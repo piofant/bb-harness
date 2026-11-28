@@ -1,0 +1,8 @@
+[Unit]
+Description=Nightly bb server export backup
+
+[Service]
+Type=oneshot
+# bb CLI запускается через `#!/usr/bin/env node` и требует Node 22 из bb-runtime, а не системный
+Environment=PATH=/root/.local/share/bb-runtime/node_modules/.bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/usr/local/lib/bb-server/bb-backup.sh

@@ -1,0 +1,6 @@
+[Unit]
+Description=bb server watchdog (Telegram alerts)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/lib/bb-server/bb-watchdog.py

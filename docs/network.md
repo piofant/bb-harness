@@ -38,6 +38,15 @@ flowchart LR
 | Телефон, чужое устройство, упал Tailscale | bb Connect, вход через аккаунт bb | `https://<handle>.getbb.app` |
 | Терминал на VPS | SSH поверх tailnet | `ssh <vps-ts-ip> -p 2222` |
 
+**Почему Tailscale, а не bb Connect.** Connect проводит трафик через Cloudflare: Мак → ближайший узел Cloudflare → туннель до VPS. Это лишний промежуточный узел и отдельный TLS на каждом соединении, а из РФ канал до Cloudflare к тому же рвётся. Tailscale соединяет Мак с VPS напрямую по WireGuard, без посредника. Замер с Мака, `/health` на новом соединении:
+
+| Путь | Время ответа |
+|---|---|
+| Tailscale, `http://<vps-ts-ip>:38886` | 0,12–0,15 с |
+| bb Connect, `https://<handle>.getbb.app` | 0,32–0,42 с |
+
+Выигрыш есть, только пока соединение прямое. Проверь `tailscale status`: напротив VPS должно быть `direct <ip:port>`. Если там `relay "<город>"`, трафик идёт через ретранслятор Tailscale (DERP), и задержка приближается к Connect. Обычно это значит, что NAT или файрвол не пропускает UDP: на VPS открой `41641/udp`.
+
 **Сервер на VPS.** Сервер и демон машины VPS запускаются одним systemd-юнитом:
 
 ```sh
@@ -78,9 +87,9 @@ Host vps
 bb-app host-daemon --auto-update --host-daemon-port 38888 --server-url https://<handle>.getbb.app
 ```
 
-- Демон ходит через bb Connect, а не через Tailscale. Так он не зависит от того, залогинен ли Tailscale на Маке. Можно указать и `--server-url http://<vps-ts-ip>:38886`, тогда без Tailscale Мак-машина пропадёт.
+- Демон ходит через bb Connect, а не через Tailscale. Так он не зависит от того, залогинен ли Tailscale на Маке. Цена — задержка Cloudflare на каждой команде агента на Маке (`mac '…'` занимает 3–5 с на шаг). Можно указать `--server-url http://<vps-ts-ip>:38886`: путь станет короче, но без Tailscale Мак-машина пропадёт.
 - Проверка: в `bb machine list` обе машины в статусе `connected`; на Маке `http://127.0.0.1:38888/status` отдаёт `connected: true`.
-- Туннель Connect иногда рвётся дольше 30 секунд. По умолчанию bb в таком случае обрывает ход агента («connection to host was lost»), поэтому на сервере стоит патч, который поднимает это время до 10 минут.
+- Туннель Connect иногда рвётся дольше 30 секунд. По умолчанию bb в таком случае обрывает ход агента («connection to host was lost»), поэтому на сервере стоит патч, который поднимает это время до 10 минут. Как он ставится и почему слетает после обновления bb — в [server/README.md](../server/README.md).
 - Когда Мак спит, машина в офлайне. Команды на Мак тогда только ставить в очередь.
 
 Что это даёт агенту на VPS:
@@ -131,6 +140,6 @@ python3 -m pproxy -l http://127.0.0.1:8118 -r socks5://127.0.0.1:1080    # HTTP-
 | bb desktop висит на «Opening bb», в `desktop.log` `ERR_CONNECTION_TIMED_OUT` | Tailscale на Маке выключен или разлогинен | войти в Tailscale; пока — `https://<handle>.getbb.app` |
 | Tailscale в `NoState`, ssh висит | включён корпоративный VPN, с Tailscale они не уживаются | выключить VPN, переподключить Wi-Fi, `tailscale up` с прежними флагами |
 | `ssh` на порт 22 висит | Tailscale SSH ждёт перелогина | ходить на 2222 |
-| Ход обрывается: «connection to host was lost» | туннель лежал дольше grace | поднять grace, проверить, что патч применился после обновления bb |
+| Ход обрывается: «connection to host was lost» | туннель лежал дольше grace | проверить grep-ом, что патч применился к текущей версии bb — [server/README.md](../server/README.md) |
 | Мак-машина офлайн | Мак спит | разбудить или поставить команду в очередь |
 | bb CLI по SSH: 401 или 410 | нет контекста bb-терминала | запускать bb CLI внутри треда |

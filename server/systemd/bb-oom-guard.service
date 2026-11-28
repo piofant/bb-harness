@@ -1,0 +1,6 @@
+[Unit]
+Description=Lower the OOM-killer priority of the bb server
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/bb-server/bb-oom-guard

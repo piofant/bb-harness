@@ -1,0 +1,9 @@
+[Unit]
+Description=Re-apply the bb server OOM priority after bb restarts
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target

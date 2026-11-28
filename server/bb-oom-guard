@@ -1,0 +1,19 @@
+#!/bin/bash
+# Убирает сервер bb из первых кандидатов OOM-killer. Это самый большой процесс на машине:
+# с обычным приоритетом его убивают сразу после Chrome, и вместе с ним падают все треды агентов.
+# Сессии агентов остаются с обычным приоритетом и уходят первыми.
+# Запускает bb-oom-guard.timer: при обновлении bb сервер перезапускается на месте с новым PID.
+# Между node и путём к серверу bb ставит флаги (--use-system-ca и др.), шаблон их пропускает.
+set -u
+
+found=0
+for pid in $(pgrep -f '^[^ ]+/node( -[^ ]+)* [^ ]+/bb-app/server/dist/index\.js( |$)'); do
+  found=1
+  adj=$(cat "/proc/$pid/oom_score_adj" 2> /dev/null) || continue
+  if [ "$adj" -gt -500 ]; then
+    echo -500 > "/proc/$pid/oom_score_adj" &&
+      echo "bb server $pid: oom_score_adj $adj -> -500"
+  fi
+done
+[ "$found" = 1 ] || echo "bb-oom-guard: bb server process not found" >&2
+exit 0

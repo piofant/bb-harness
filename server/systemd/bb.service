@@ -1,0 +1,19 @@
+# Сервер bb и демон машины VPS одним юнитом. Сервер слушает только loopback,
+# наружу его выводит Tailscale Serve — см. docs/network.md.
+[Unit]
+Description=bb server and agent host
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/root
+Environment=PATH=/root/.local/share/bb-runtime/node_modules/.bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/root/.local/share/bb-runtime/node_modules/.bin/node /root/.local/share/bb-runtime/node_modules/bb-app/dist/bb-app.js --server-bind-host 127.0.0.1 --server-port 38886 --host-daemon-port 38887
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
