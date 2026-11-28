@@ -4,6 +4,8 @@
 
 Ниже `<vps-ts-ip>` — адрес VPS в tailnet (`100.x.y.z`), `<handle>` — твой адрес в bb Connect.
 
+Если хочешь поручить настройку агенту, скопируй [готовую инструкцию для агента](claude-code-setup.md). Там же список того, что понадобится.
+
 ```mermaid
 flowchart LR
   subgraph Mac
