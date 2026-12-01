@@ -23,17 +23,31 @@ systemd → bb-app (из bb-runtime) → bb-app текущей версии
 
 ## Установка
 
+На новой Linux VPS с systemd понадобятся npm, curl и права sudo. Выполни команды из корня копии этого репозитория. Если bb уже запущен, сначала проверь его локальный адрес и используй действующую установку.
+
 ```sh
-sudo install -d /usr/local/lib/bb-server /etc/bb
-sudo install -m 755 server/bb_reconnect_patch.py server/bb-grace-patch-all.sh \
-  server/bb-oom-guard server/bb-watchdog.py server/bb-backup.sh /usr/local/lib/bb-server/
-sudo cp -r server/systemd/* /etc/systemd/system/
-# /etc/bb/claude.env, /etc/bb/watchdog.env, /etc/bb/backup.env — см. ниже, права 0600
+sudo install -d /root/.local/share/bb-runtime
+sudo npm install --prefix /root/.local/share/bb-runtime bb-app node@22
+sudo install -m 644 server/systemd/bb.service /etc/systemd/system/bb.service
 sudo systemctl daemon-reload
-sudo systemctl enable --now bb.service bb-oom-guard.timer bb-watchdog.timer bb-backup.timer
+sudo systemctl enable --now bb.service
+curl --fail --retry 10 --retry-connrefused http://127.0.0.1:38886/health
 ```
 
-Дальше: вывести порт в tailnet через `tailscale serve` и подключить Мак второй машиной — [docs/network.md](../docs/network.md).
+Когда сервер ответит, подключи Мак по [сетевому гайду](../docs/network.md). Для работы с Claude выбери в bb провайдер `claude-code` на VPS и отправь пробный запрос.
+
+### Дополнительно для обслуживаемого сервера
+
+Для патча и таймеров установи вспомогательные файлы. Сторож требует настроенного Telegram, бэкап по умолчанию сохраняется на VPS.
+
+```sh
+sudo install -d /usr/local/lib/bb-server /etc/bb
+sudo install -m 755 server/bb_reconnect_patch.py server/bb-grace-patch-all.sh server/bb-oom-guard server/bb-watchdog.py server/bb-backup.sh /usr/local/lib/bb-server/
+sudo cp -r server/systemd/bb.service.d server/systemd/*.timer server/systemd/bb-*.service /etc/systemd/system/
+sudo systemctl daemon-reload
+```
+
+После настройки нужной функции включи соответствующий таймер командой `sudo systemctl enable --now <имя>.timer`. Изменения drop-in для bb вступят в силу при следующем запуске сервиса.
 
 ## Страховки
 
@@ -90,7 +104,8 @@ TELEGRAM_CHAT_ID=...
 
 ```sh
 BB_CLI=/root/.local/share/bb-runtime/node_modules/bb-app/host-daemon/dist/bb
-BB_BACKUP_REMOTE=bbcrypt:          # или gdrive:bb-backups; пусто — только локальная копия
+BB_BACKUP_REMOTE=                  # по умолчанию копия остаётся на VPS
+# Для облака укажи заранее настроенный remote типа crypt, например bbcrypt:
 # RCLONE_CONFIG=/root/.config/rclone/rclone.conf
 ```
 
@@ -102,7 +117,7 @@ BB_BACKUP_REMOTE=bbcrypt:          # или gdrive:bb-backups; пусто — т
 
 ## Что включено в самом bb
 
-- Провайдеры: `claude-code`, `codex`, `acp-antigravity` (плагин [antigravity-acp](../plugins/antigravity-acp)). Вход Claude Code для агентов задаёт `60-claude-auth.conf`: `CLAUDE_CODE_OAUTH_TOKEN` из `claude setup-token` в `/etc/bb/claude.env`.
+- Провайдеры: `claude-code`, `codex`, `acp-antigravity` (плагин [antigravity-acp](../plugins/antigravity-acp)). По умолчанию Claude Code использует обычный вход пользователя сервиса. Если для systemd нужен отдельный OAuth-токен, его подключает `60-claude-auth.conf`: `CLAUDE_CODE_OAUTH_TOKEN` из `claude setup-token` в `/etc/bb/claude.env`.
 - Встроенные плагины, на которые опирается работа: `provider-retry` и `concurrency-limit` (повторы и лимит параллельных ходов), `automations` (ночные задачи), `connect` (`bb connect expose`, `<handle>.getbb.app`), `push-notifications`, `secrets`, `tasks`, `side-chat`, `scheduled-send`, `provider-usage`.
 - Свои плагины — из [plugins/](../plugins). Из сторонних — `host-monitor`: `bb plugin install git:https://github.com/MateoCerquetella/bb-plugins.git --subdirectory host-monitor`.
 - Автоматизации bb: ночной коммит результатов рабочей папки, еженедельная уборка забытых git worktree, ежедневный перенос постоянных тредов в разделы ([areas/](../areas)).

@@ -55,7 +55,7 @@ flowchart LR
 bb-app --server-bind-host 127.0.0.1 --server-port 38886 --host-daemon-port 38887
 ```
 
-Наружу порт выводит только Tailscale Serve, и только внутри tailnet:
+Перед включением Tailscale Serve проверь правила доступа tailnet к порту 38886. В общей сети доступ может быть у других участников. Для устройств, которым разрешён доступ, настрой TCP-перенаправление:
 
 ```sh
 tailscale serve --bg --tcp 38886 tcp://127.0.0.1:38886
@@ -65,12 +65,12 @@ tailscale serve status   # tcp://<vps-ts-ip>:38886 → tcp://127.0.0.1:38886
 Почему так:
 - Привязать сервер к Tailscale-адресу нельзя: bb принимает в `--server-bind-host` только `127.0.0.1` или `0.0.0.0`.
 - `0.0.0.0` и `tailscale funnel` не включать: через API bb можно выполнять команды и читать файлы на машине.
-- HTTPS-сертификатов в tailnet нет, поэтому адрес открывается по `http`. Трафик всё равно шифрует WireGuard. Минус в том, что на http-странице Chromium прячет Clipboard API, и картинки из bb не копируются. Это чинит плагин [clickable-reads](../plugins/clickable-reads): он кладёт картинку в буфер обмена прямо на Маке.
+- В этом примере клиент открывает `http` по IP через TCP-перенаправление. Для DNS-имени машины Tailscale также поддерживает [HTTPS](https://tailscale.com/kb/1153/enabling-https). Трафик всё равно шифрует WireGuard. Минус в том, что на http-странице Chromium прячет Clipboard API, и картинки из bb не копируются. Это чинит плагин [clickable-reads](../plugins/clickable-reads): он кладёт картинку в буфер обмена прямо на Маке.
 - Имя `<vps>.<tailnet>.ts.net` работает только там, где включён MagicDNS. Надёжнее ходить по IP.
 
 **bb desktop.** Адрес сервера задаётся в `~/Library/Application Support/bb/server-target.json`: `"target": "custom"`, `"customServerUrl": "http://<vps-ts-ip>:38886"`.
 
-**SSH.** sshd на VPS слушает порт 2222. Порт 22 на Tailscale-адресе перехватывает Tailscale SSH, а в режиме check он каждые ~12 ч просит перелогиниться в браузере. Поэтому заходим обычным ключом на 2222. Блок для `~/.ssh/config`:
+**SSH.** В этом примере sshd на VPS слушает порт 2222. На своей VPS используй действующий SSH-порт и имя пользователя. Порт 22 на Tailscale-адресе перехватывает Tailscale SSH, а в режиме check он каждые ~12 ч просит перелогиниться в браузере. Поэтому заходим обычным ключом на 2222. Блок для `~/.ssh/config`:
 
 ```
 Host vps
@@ -113,7 +113,7 @@ systemd → bb-app → host-daemon → bb-provider-bridge-worker
 ```
 
 - Агент работает в папке проекта на VPS. MCP-серверы агента запускаются его дочерними процессами.
-- Вход в Claude Code — подписка, токен лежит в drop-in юнита (`<unit>.service.d/*.conf`), а не в репозитории. У Codex свой вход (`codex login`), у Antigravity — свой OAuth через ACP.
+- Вход в Claude Code — подписка, при обычном входе используется авторизация пользователя сервиса. Если настроен отдельный токен, drop-in указывает на файл `/etc/bb/claude.env`. У Codex свой вход (`codex login`), у Antigravity — свой OAuth через ACP.
 - Запросы к моделям идут с VPS напрямую: VPS стоит за пределами РФ.
 - Если у Claude кончился лимит, слетел вход или упал провайдер, плагин [claude-codex-fallback](../plugins/claude-codex-fallback) продолжает работу в Codex, затем в Gemini.
 - Список провайдеров — `bb provider list`, модели — `bb provider models <id>`.
@@ -141,7 +141,7 @@ python3 -m pproxy -l http://127.0.0.1:8118 -r socks5://127.0.0.1:1080    # HTTP-
 |---|---|---|
 | bb desktop висит на «Opening bb», в `desktop.log` `ERR_CONNECTION_TIMED_OUT` | Tailscale на Маке выключен или разлогинен | войти в Tailscale; пока — `https://<handle>.getbb.app` |
 | Tailscale в `NoState`, ssh висит | включён корпоративный VPN, с Tailscale они не уживаются | выключить VPN, переподключить Wi-Fi, `tailscale up` с прежними флагами |
-| `ssh` на порт 22 висит | Tailscale SSH ждёт перелогина | ходить на 2222 |
+| `ssh` на порт 22 висит | возможен запрос повторного входа в Tailscale SSH | проверить запрос на вход и порт sshd на VPS; 2222 подходит, если sshd слушает этот порт |
 | Ход обрывается: «connection to host was lost» | туннель лежал дольше grace | проверить grep-ом, что патч применился к текущей версии bb — [server/README.md](../server/README.md) |
 | Мак-машина офлайн | Мак спит | разбудить или поставить команду в очередь |
 | bb CLI по SSH: 401 или 410 | нет контекста bb-терминала | запускать bb CLI внутри треда |
