@@ -119,19 +119,28 @@ def route_section(cli, ident, thread, area):
 def _dicts(items):
     return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
 
-def is_bb_auto_title(events, prompts):
+def is_bb_auto_title(events, prompts, thread=None):
     """Cheap gate: bb's own title generator ran and the user sent no follow-up (thread history
     omits the spawn prompt). Missing or odd data means a manual title."""
     if not isinstance(prompts, list) or prompts:
         return False
+    provisioned = user_spawn = False
     for event in _dicts(events):
+        data = event.get('data') if isinstance(event.get('data'), dict) else {}
+        if event.get('type') == 'client/thread/start':
+            user_spawn = data.get('source') == 'spawn' and data.get('initiator') == 'user'
         if event.get('type') != 'system/thread-provisioning':
             continue
-        data = event.get('data') if isinstance(event.get('data'), dict) else {}
+        provisioned = True
         if any(isinstance(entry.get('metadata'), dict) and entry['metadata'].get('titleGenerated')
                for entry in _dicts(data.get('entries'))):
             return True
-    return False
+    # Spawn into an already prepared environment: bb names the thread silently (no provisioning
+    # transcript). An explicit --title leaves the same log, so trust this only for visible root
+    # threads: agents and plugins that pass --title spawn children or hidden workers. Residual risk:
+    # a person running `bb thread spawn --environment … --title …` by hand without a parent.
+    root = isinstance(thread, dict) and not thread.get('parentThreadId') and thread.get('visibility') != 'hidden'
+    return user_spawn and not provisioned and root
 
 def only_spawn_turn(events):
     """History misses system wake-ups (tells, child completions), so confirm in the full log that
@@ -200,6 +209,11 @@ def main():
     parser.add_argument('--force', action='store_true', help='Use only for an explicit rename request')
     parser.add_argument('--timezone', default='UTC', help='IANA timezone; same default on every host')
     args = parser.parse_args()
+    # Codex's background consolidation runs here and can inherit the foreground BB thread ID.
+    codex_home = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex').expanduser()
+    if Path.cwd().resolve().is_relative_to((codex_home / 'memories').resolve()):
+        print(json.dumps({'status': 'skipped_codex_memory_workspace'}))
+        return
     backend = args.backend or ('bb' if os.environ.get('BB_THREAD_ID') else 'codex')
     ident = args.id or os.environ.get('BB_THREAD_ID' if backend == 'bb' else 'CODEX_THREAD_ID')
     if not ident:
@@ -211,11 +225,11 @@ def main():
             cli = bb_command()
             reads = bb_read(cli, ident, {'show': ['show'], 'log': ['log', '--limit', '12'], 'history': ['history']})
             if not isinstance(reads['show'], dict) or not isinstance(reads['show'].get('thread'), dict):
-                raise RuntimeError('bb thread show failed')
+                raise RuntimeError('bb thread show failed — bb не ответил; если команда шла в песочнице Bash — повтори её без песочницы, иначе проверь id треда и сервер bb')
             thread = reads['show']['thread']
             current = thread.get('title') or ''
             if (current and not args.force and not FORMAT.match(current)
-                    and is_bb_auto_title(events_of(reads['log']), reads['history'])):
+                    and is_bb_auto_title(events_of(reads['log']), reads['history'], thread)):
                 auto_title = only_spawn_turn(events_of(bb_read(cli, ident, {'log': ['log', '--all']})['log']))
         else:
             rpc = Rpc()

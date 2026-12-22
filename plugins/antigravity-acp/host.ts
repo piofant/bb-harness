@@ -11,6 +11,10 @@ import { experimental_defineHostEntry } from "@get-bb/plugin-sdk/host";
 import { agyHostContract } from "./contract.js";
 import { probeLocal, runInstall } from "./install.js";
 import { probeQuota } from "./quota.js";
+import { createSteerBridge } from "./steer-bridge.js";
+import { antigravityHome, removeProbeSession } from "./probe-session.js";
+
+const steerWrappedAcpBridge = createSteerBridge(experimental_acpProviderBridge);
 
 import {
   normalizeModelId,
@@ -32,6 +36,9 @@ const CACHE_FILE = path.join(
 );
 
 const CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6h — picker never stale, background refresh handles rotation
+// bb asks for the model list every 15–60 s; a background refresh starts the Antigravity server, so
+// at most one an hour (it was one a minute).
+const BACKGROUND_REFRESH_MS = 60 * 60 * 1000;
 
 // Per-provider default configurability
 
@@ -107,9 +114,19 @@ async function queryAcpServer(
   env: Record<string, string>,
 ): Promise<RawModel[]> {
   return new Promise((resolve, reject) => {
+    const procEnv = { ...process.env, ...env };
     const proc = spawn(command, args, {
-      env: { ...process.env, ...env },
+      env: procEnv,
       stdio: ["pipe", "pipe", "ignore"],
+    });
+    // The session opened below exists only to read the model list: delete it once the server is gone.
+    let probeSessionId: string | undefined;
+    proc.once("exit", () => {
+      try {
+        removeProbeSession(probeSessionId, antigravityHome(procEnv));
+      } catch (err) {
+        if (process.env.DEBUG) console.error("[acp-antigravity] Failed removing probe session:", err);
+      }
     });
 
     const rl = readline.createInterface({ input: proc.stdout });
@@ -149,6 +166,7 @@ async function queryAcpServer(
           clientCapabilities: {},
         });
         const session: any = await send("session/new", { cwd: process.cwd(), mcpServers: [] });
+        probeSessionId = session?.sessionId;
         const modelOption = session?.configOptions?.find((c: any) => c.id === "model");
         const rawList = (modelOption?.options ?? []).map((o: any) => ({
           id: o.value,
@@ -219,8 +237,10 @@ export const experimental_providerBridge = {
           } else {
             // Re-derive from cache to honor current defaultModel setting
             activeCatalog = parseWithSettings(activeCatalog.rawModels, launchSpec?.env);
-            if (Date.now() - lastRefreshAt > 60_000) {
-              // Background refresh (debounced 60s) to pick up added/deprecated models without blocking
+            if (Date.now() - lastRefreshAt > BACKGROUND_REFRESH_MS) {
+              // Background refresh (at most hourly) to pick up added/deprecated models without blocking.
+              // The attempt counts even if it fails, so a broken login does not start a server per request.
+              lastRefreshAt = Date.now();
               refreshModels(launchSpec);
             }
           }
@@ -265,10 +285,10 @@ export const experimental_providerBridge = {
     } catch (err) {
       if (process.env.DEBUG) console.error("[acp-antigravity] Error in handleLine:", err);
     }
-    return experimental_acpProviderBridge.handleLine(line);
+    return steerWrappedAcpBridge.handleLine(line);
   },
   onClose: () => {
-    return experimental_acpProviderBridge.onClose?.();
+    return steerWrappedAcpBridge.onClose?.();
   },
 };
 

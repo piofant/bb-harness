@@ -1,0 +1,29 @@
+# Пользовательский юнит сервиса распознавания для плагина voice-ru.
+# Поставить:
+#   mkdir -p ~/.config/systemd/user
+#   cp systemd/bb-voice-ru.service ~/.config/systemd/user/
+#   поправь путь к stt/server.py в ExecStart, если плагин лежит не в ~/bb-plugins/voice-ru
+#   systemctl --user daemon-reload && systemctl --user enable --now bb-voice-ru
+#   loginctl enable-linger "$USER"   # чтобы сервис жил без входа в систему
+[Unit]
+Description=bb voice input: local Russian speech-to-text (faster-whisper)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/bb-plugins/voice-ru/stt
+Environment=VOICE_RU_HOST=127.0.0.1
+Environment=VOICE_RU_PORT=8791
+# Модель скачивается из Hugging Face при первом запуске (~1,6 ГБ в ~/.cache/huggingface).
+# После первой загрузки можно запретить сеть:
+# Environment=HF_HUB_OFFLINE=1
+# Своя модель или локальная папка с ней:
+# Environment=VOICE_RU_MODEL=%h/models/faster-whisper-large-v3-turbo
+ExecStart=/usr/bin/env python3 -u %h/bb-plugins/voice-ru/stt/server.py
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target

@@ -12,3 +12,4 @@ def isolated_home(tmp_path, monkeypatch):
     """Defaults of harness_sync (Claude skills, Codex hooks, main list) must never hit the real home."""
     monkeypatch.setattr(harness_sync, "HOME", tmp_path / "home")
     monkeypatch.setattr(harness_sync, "MAIN", tmp_path / "home" / "main_skills.json")
+    monkeypatch.setattr(harness_sync, "NOTES", tmp_path / "home" / "gemini_skill_notes.json")

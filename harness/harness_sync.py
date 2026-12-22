@@ -27,7 +27,9 @@ HOME = Path.home()
 BRIDGE = Path(__file__).resolve().with_name("mcp_bridge.py")
 MAIN = Path(__file__).resolve().with_name("main_skills.json")
 COMPACT = Path(__file__).resolve().with_name("gemini_skill_descriptions.json")
+NOTES = Path(__file__).resolve().with_name("gemini_skill_notes.json")
 CARD_MARK = "<!-- managed by harness_sync: compact card -->"
+NOTE_MAX_BYTES = 600
 # Antigravity fills its skill list shortest-first up to ~44 KB of description bytes;
 # cards stay well under the cutoff so they are always listed.
 CARD_MAX_BYTES = 300
@@ -67,18 +69,39 @@ def load_compact(path: Path | None) -> dict[str, str]:
     return data
 
 
+def load_notes(path: Path | None) -> dict[str, str]:
+    """Harness notes for Gemini cards: one line per skill, shown before the pointer to the full
+    instruction. Used where a skill's own text conflicts with the harness rules (e.g. approval
+    gates vs autonomy); the source SKILL.md is never edited."""
+    if path is None or not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as e:
+        raise SystemExit(f"skill notes {path}: invalid JSON: {e}")
+    if not isinstance(data, dict) or not all(
+            isinstance(v, str) and v.strip() and "\n" not in v for v in data.values()):
+        raise SystemExit(f"skill notes {path}: expected {{name: one-line non-empty string}}")
+    long = sorted(k for k, v in data.items() if len(v.encode()) > NOTE_MAX_BYTES)
+    if long:
+        raise SystemExit(f"skill notes {path}: over {NOTE_MAX_BYTES} UTF-8 bytes: {', '.join(long)}")
+    return data
+
+
 MAC_ONLY_NOTE = (
     "Скилл работает только на вашем Маке: на текущем хосте нет нужной сети или учётных данных. "
     "Выполняй его через скилл mac-bridge: команды и скрипты из инструкции — `mac -l '<команда>'` "
     "(`-l` — логин-шелл с токенами), пути к скриптам маковские (`~/.claude/skills/{name}/...`); "
     "агент с MCP Мака — `mac-run \"задача\"`. Изменяющие действия — только после превью и явного "
-    "подтверждения пользователя.\n\n")
+    "подтверждения пользователя. Исключение — комментарий к задаче в трекере по прямой просьбе "
+    "«отпиши в задачу»: она уже подтверждение. Сообщения, письма и встречи — черновиком до «отправляй».\n\n")
 
 
-def card_text(name: str, src: Path, description: str, mac_only: bool = False) -> str:
+def card_text(name: str, src: Path, description: str, mac_only: bool = False, note: str = "") -> str:
     # JSON strings are valid YAML double-quoted scalars, so any quote or backslash is safe.
     return (f"---\nname: {name}\ndescription: {json.dumps(description, ensure_ascii=False)}\n---\n\n"
             f"{CARD_MARK}\n\n" + (MAC_ONLY_NOTE.format(name=name) if mac_only else "")
+            + (f"{note.strip()}\n\n" if note else "")
             + f"Полная инструкция скилла — `{src / 'SKILL.md'}`. Прочитай её целиком и работай "
             f"по ней; относительные пути в ней считай от `{src}/`.\n")
 
@@ -264,9 +287,11 @@ def is_card(p: Path) -> bool:
 
 
 def sync_skills(skills_src: Path, target: Path, codex_cfg: dict, apply: bool,
-                compact: dict[str, str] | None = None, mac_only: set[str] | None = None) -> list[str]:
+                compact: dict[str, str] | None = None, mac_only: set[str] | None = None,
+                notes: dict[str, str] | None = None) -> list[str]:
     changes: list[str] = []
     compact = compact or {}
+    notes = notes or {}
     want = desired_skills(skills_src, codex_cfg)
     if apply:
         target.mkdir(parents=True, exist_ok=True)
@@ -293,7 +318,7 @@ def sync_skills(skills_src: Path, target: Path, codex_cfg: dict, apply: bool,
         p = target / name
         present = (p.exists() or p.is_symlink()) and name not in gone
         if name in compact:
-            text = card_text(name, src, compact[name], name in (mac_only or ()))
+            text = card_text(name, src, compact[name], name in (mac_only or ()), notes.get(name, ""))
             if present and not is_card(p):
                 changes.append(f"skill ={name} (kept: not managed by harness_sync)")
                 continue
@@ -424,11 +449,14 @@ def main(argv: list[str] | None = None) -> int:
                     help="JSON {skill: short description} served to Gemini as compact cards")
     ap.add_argument("--no-auto-compact", action="store_true",
                     help="legacy mode: only use cards explicitly listed in --compact")
+    ap.add_argument("--notes", type=Path, default=NOTES,
+                    help="JSON {skill: one-line harness note} shown in the Gemini card before the pointer")
     args = ap.parse_args(argv)
 
     with open(args.codex_config, "rb") as f:
         codex_cfg = tomllib.load(f)
     compact = load_compact(args.compact)
+    notes = load_notes(args.notes)
     if not args.no_auto_compact:
         compact = catalog_descriptions(desired_skills(args.skills_src, codex_cfg), compact)
     prompt_hooks = codex_prompt_hooks(args.codex_hooks)
@@ -436,7 +464,8 @@ def main(argv: list[str] | None = None) -> int:
     apply = not args.check
 
     def run(apply_now: bool) -> list[str]:
-        return (sync_skills(args.skills_src, args.gemini_config / "skills", codex_cfg, apply_now, compact, mac_only)
+        return (sync_skills(args.skills_src, args.gemini_config / "skills", codex_cfg, apply_now, compact, mac_only,
+                            notes)
                 + sync_claude_skills(args.skills_src, args.claude_skills, codex_cfg, main_skills, mac_only, apply_now)
                 + sync_mcp(args.gemini_config / "mcp_config.json", codex_cfg, args.python, apply_now)
                 + sync_prompt_hooks(args.gemini_config / "prompt_hooks.json", prompt_hooks, apply_now))
@@ -444,6 +473,10 @@ def main(argv: list[str] | None = None) -> int:
     changes = run(False)  # a dry pass first: any unreadable input stops us before the first write
     if apply:
         changes = run(True)
+    known = desired_skills(args.skills_src, codex_cfg)
+    changes += [f"note ?{name} (kept: no such enabled skill, note unused)" for name in sorted(notes) if name not in known]
+    changes += [f"note ?{name} (kept: skill has no compact card in this mode, note unused)"
+                for name in sorted(notes) if name in known and name not in compact]
     drift = [c for c in changes if "(kept" not in c]
     for c in changes:
         print(c)

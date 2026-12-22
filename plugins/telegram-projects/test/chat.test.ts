@@ -20,6 +20,11 @@ function fixture(
     fetchFile?: (f: TelegramFile, signal: AbortSignal) => Promise<Uint8Array>;
     filesDeadlineMs?: number;
     retryMs?: number[];
+    extra?: number[];
+    transcribe?: (v: any) => Promise<string>;
+    log?: (line: string) => void;
+    fileLimit?: () => number;
+    saveFile?: (f: TelegramFile, signal: AbortSignal) => Promise<string>;
   } = {},
 ) {
   const data = new Map<string, any>();
@@ -157,6 +162,7 @@ function fixture(
     },
     spool: dir,
     owner: () => OWNER_ID,
+    extra: () => opts.extra ?? [],
     baseUrl: "https://bb.example",
     signal: new AbortController().signal,
     rich: () => false,
@@ -166,6 +172,11 @@ function fixture(
     fetchFile: opts.fetchFile ?? (async () => new Uint8Array([1, 2, 3])),
     filesDeadlineMs: opts.filesDeadlineMs,
     retryMs: opts.retryMs ?? [1, 1],
+    transcribe: opts.transcribe,
+    log: opts.log,
+    timeZone: "Europe/Moscow",
+    fileLimit: opts.fileLimit,
+    saveFile: opts.saveFile,
   });
   let update = 0;
   const input = (text: string, topicId = opts.single ? 0 : 100): ChatInput => ({
@@ -1014,8 +1025,8 @@ test("single chat: a reply to an old question card answers it after switching ba
   }
 });
 
-async function pinnedChat() {
-  const f = fixture({ single: true, pinned: true });
+async function pinnedChat(opts: Parameters<typeof fixture>[0] = {}) {
+  const f = fixture({ single: true, pinned: true, ...opts });
   await f.bridge.handle(f.input("/project", 0));
   await f.press("project");
   await f.bridge.handle(f.input("Первый", 0));
@@ -1864,7 +1875,7 @@ test("files: a file Telegram will not hand over, or a failed download, cancels t
     f.cleanup();
   }
 });
-test("files: an album goes to BB as one message once it settles, and a later message waits for it", async () => {
+test("files: an album goes to BB as one message once it settles; words sent right after it join the same batch", async () => {
   const f = await pinnedChat();
   try {
     const now = Date.now();
@@ -1882,24 +1893,22 @@ test("files: an album goes to BB as one message once it settles, and a later mes
     assert.equal(sends(f).length, before, "a fresh album waits, and so does the message after it");
     put(first, now - 5000);
     put(second, now - 5000);
+    put(later, now - 5000);
     await f.bridge.tick();
     await drain(f);
     assert.deepEqual(sends(f).slice(before).map((x) => x[1].input), [
       [
-        { type: "text", text: "Сравни два слайда", mentions: [] },
+        { type: "text", text: "Сравни два слайда\n\nИ ещё вопрос", mentions: [] },
         { type: "localImage", path: "proj_one/a.jpg" },
         { type: "localImage", path: "proj_one/b.jpg" },
       ],
     ]);
-    for (const x of [first, second]) {
+    for (const x of [first, second, later]) {
       const kept = f.store.get<any>("chat:in:" + x.updateId);
       assert.equal(kept.state, "done");
       assert.equal(kept.input.files, undefined);
       assert.equal(kept.input.text, undefined);
     }
-    await f.bridge.tick();
-    await drain(f);
-    assert.deepEqual(sends(f).at(-1)![1].input, [{ type: "text", text: "И ещё вопрос", mentions: [] }]);
   } finally {
     f.cleanup();
   }
@@ -2217,6 +2226,622 @@ test("files: the deadline running out during a pause starts no new try", async (
     assert.equal(f.bridge.status().fileRetries, retries, "a try cut by the deadline is not counted");
     assert.ok(Date.now() - started < 900, "the pause ends with the deadline");
     assert.match(texts(f).at(-1)!, /BB не принял файл/);
+  } finally {
+    f.cleanup();
+  }
+});
+
+const EXTRA_ID = 100000002;
+test("extra user: accepted only when listed; the agent's answer and questions go to their chat, the status card to the owner", async () => {
+  const f = fixture({ single: true, pinned: true, extra: [EXTRA_ID] });
+  const g = fixture({ single: true, pinned: true });
+  try {
+    await f.bridge.handle(f.input("/project", 0));
+    await f.press("project");
+    await f.bridge.handle(f.input("Первый", 0));
+    f.bridge.accept({ ...f.input("от второго", 0), chatId: EXTRA_ID });
+    assert.throws(() => f.bridge.accept({ ...f.input("чужой", 0), chatId: 777 }), /foreign_identity/);
+    assert.throws(() => g.bridge.accept({ ...g.input("не в списке", 0), chatId: EXTRA_ID }), /foreign_identity/);
+    await f.bridge.handle({ ...f.input("Сделай", 0), chatId: EXTRA_ID });
+    assert.equal(f.calls.at(-1)?.[0], "send");
+    assert.equal(f.calls.at(-1)?.[1].threadId, "thr_one");
+    f.setEvents([
+      { seq: 1, type: "item/completed", scope: { kind: "turn", turnId: "t" }, data: { item: { type: "agentMessage", text: "Готово для второго" } } },
+      { seq: 2, type: "turn/completed", scope: { kind: "turn", turnId: "t" }, data: { status: "completed" } },
+    ]);
+    f.setQuestions([
+      { id: "q1", status: "pending", payload: { kind: "plugin", title: "Form" } },
+    ]);
+    await f.bridge.observe();
+    await f.bridge.flush();
+    const answer = f.sent.find((x) => x.text === "Готово для второго");
+    assert.equal(answer?.strangerChatId, EXTRA_ID);
+    assert.ok(f.sent.some((x) => String(x.text).startsWith("📨") && x.strangerChatId === EXTRA_ID));
+    // Message ids of the extra chat never map replies to threads in the owner's chat.
+    const answerId = f.store.get<{ sentId: number }>([...f.data.keys()].find((k) => f.data.get(k)?.chatId === EXTRA_ID && k.startsWith("chat:out:event:"))!)!.sentId;
+    assert.equal(f.store.get("chat:msgthread:" + answerId), undefined);
+    const question = f.sent.find((x) => String(x.text).startsWith("❓"));
+    const status = f.sent.find((x) => String(x.text).startsWith("📍"));
+    assert.ok(question && status);
+    assert.equal(question.strangerChatId, EXTRA_ID);
+    assert.equal(status.strangerChatId, undefined);
+    // The owner speaks again: the next answer is theirs.
+    await f.bridge.handle(f.input("Теперь я", 0));
+    f.setEvents([
+      { seq: 3, type: "item/completed", scope: { kind: "turn", turnId: "t2" }, data: { item: { type: "agentMessage", text: "Готово для владельца" } } },
+      { seq: 4, type: "turn/completed", scope: { kind: "turn", turnId: "t2" }, data: { status: "completed" } },
+    ]);
+    await f.bridge.observe();
+    await f.bridge.flush();
+    assert.equal(f.sent.find((x) => x.text === "Готово для владельца")?.strangerChatId, undefined);
+  } finally {
+    f.cleanup();
+    g.cleanup();
+  }
+});
+test("extra user: a menu they open is answered and edited in their own chat", async () => {
+  const f = fixture({ single: true, pinned: true, extra: [EXTRA_ID] });
+  try {
+    await f.bridge.handle({ ...f.input("/menu", 0), chatId: EXTRA_ID });
+    await f.bridge.flush();
+    assert.ok(f.sent.length > 0);
+    for (const x of f.sent) assert.equal(x.strangerChatId, EXTRA_ID, String(x.text));
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("extra user: answers a question by replying to its card; the owner's same message number never hits it", async () => {
+  const f = fixture({ single: true, pinned: true, extra: [EXTRA_ID] });
+  try {
+    await f.bridge.handle(f.input("/project", 0));
+    await f.press("project");
+    await f.bridge.handle({ ...f.input("Спроси меня", 0), chatId: EXTRA_ID });
+    f.setQuestions([
+      { id: "q", status: "pending", payload: { kind: "user_question", questions: [{ id: "q1", prompt: "Ответ?", allowFreeText: true, multiSelect: false, options: [] }] } },
+    ]);
+    await f.bridge.observe();
+    await f.bridge.flush();
+    const card = f.sent.find((x) => String(x.text).startsWith("❓"));
+    assert.equal(card?.strangerChatId, EXTRA_ID);
+    const cardId = f.sent.indexOf(card) + 11; // the fixture numbers sent messages from 11
+    // The owner replies to their own message with the same number: not an answer.
+    await f.bridge.handle({ ...f.input("Это не ответ", 0), replyTo: cardId });
+    assert.equal(f.calls.filter((x) => x[0] === "resolve").length, 0);
+    await f.bridge.handle({ ...f.input("Мой ответ", 0), chatId: EXTRA_ID, replyTo: cardId });
+    assert.equal(f.calls.filter((x) => x[0] === "resolve").length, 1);
+    assert.equal(f.calls.at(-1)[1].resolution.answers.q1.freeText, "Мой ответ");
+  } finally {
+    f.cleanup();
+  }
+});
+test("extra user taken off the list: a message still queued is dropped, never run", async () => {
+  const list = [EXTRA_ID];
+  const f = fixture({ single: true, pinned: true, extra: list });
+  try {
+    await f.bridge.handle(f.input("/project", 0));
+    await f.press("project");
+    await f.bridge.handle(f.input("Первый", 0));
+    const before = f.calls.length;
+    const sentBefore = f.sent.length;
+    list.length = 0;
+    await f.bridge.handle({ ...f.input("Уже нельзя", 0), chatId: EXTRA_ID });
+    await f.bridge.flush();
+    assert.equal(f.calls.length, before);
+    assert.ok(!f.sent.slice(sentBefore).some((x) => x.strangerChatId === EXTRA_ID));
+  } finally {
+    f.cleanup();
+  }
+});
+
+// ── Batches: messages sent in a row reach BB as one message under one acknowledgement ──
+const queue = (f: ReturnType<typeof fixture>, input: ChatInput, at = Date.now()) =>
+  f.store.put("chat:in:" + input.updateId, { input, state: "pending", at });
+const age = (f: ReturnType<typeof fixture>, ms: number) => {
+  for (const [k, v] of [...f.data])
+    if (k.startsWith("chat:in:") && v.state === "pending") f.data.set(k, { ...v, at: v.at - ms });
+};
+const step = async (f: ReturnType<typeof fixture>) => {
+  await f.bridge.tick();
+  await drain(f);
+  await f.bridge.flush();
+};
+/** Telegram messages the batch sent and edited, after the pinned chat was set up. */
+const tgFrom = (f: ReturnType<typeof fixture>, from: number) =>
+  f.sent.slice(from).filter((x) => /^📨/.test(String(x.text)));
+/** The Telegram id of a sent message: the fake counts every call from 11. */
+const idOf = (f: ReturnType<typeof fixture>, x: any) => 11 + f.sent.indexOf(x);
+const fwd = (f: ReturnType<typeof fixture>, text: string, from = "Анна Смирнова", date = Date.UTC(2026, 11, 7, 11, 3) / 1000): ChatInput => ({
+  ...f.input(text, 0),
+  forward: { from, date },
+});
+test("batch: forwards in a row wait for quiet, then reach BB as one message with authors and times", async () => {
+  const lines: string[] = [];
+  const f = await pinnedChat({ log: (l) => lines.push(l) });
+  try {
+    await f.bridge.flush();
+    const tg0 = f.sent.length;
+    const sends0 = sends(f).length;
+    queue(f, fwd(f, "Привет, как дела?"));
+    queue(f, fwd(f, "Скинь отчёт до пятницы"));
+    queue(f, fwd(f, "Новости дня", "Канал (Иван)"));
+    await step(f);
+    assert.equal(sends(f).length, sends0, "fresh messages wait for quiet");
+    assert.deepEqual(
+      tgFrom(f, tg0).map((x) => [x.method, x.text]),
+      [["sendMessage", "📨 Принято 3 сообщения — отправлю одним пакетом."]],
+    );
+    const ack = idOf(f, tgFrom(f, tg0)[0]);
+    queue(f, f.input("Что думаешь?", 0));
+    await step(f);
+    assert.equal(tgFrom(f, tg0).length, 1, "the count is edited at most once a second");
+    for (const [k, v] of [...f.data]) if (k.startsWith("chat:batch:")) f.data.set(k, { ...v, at: v.at - 1100 });
+    await step(f);
+    assert.deepEqual(tgFrom(f, tg0 + 1).map((x) => [x.method, x.message_id, x.text]), [
+      ["editMessageText", ack, "📨 Принято 4 сообщения — отправлю одним пакетом."],
+    ]);
+    age(f, 3000);
+    await step(f);
+    assert.deepEqual(sends(f).slice(sends0).map((x) => x[1].input), [
+      [
+        {
+          type: "text",
+          text:
+            "Переслано 3 сообщения из переписки с Анна Смирнова, Канал (Иван)\n\n" +
+            "↪ от Анна Смирнова, 07.12 14:03\n> Привет, как дела?\n\n" +
+            "↪ от Анна Смирнова, 07.12 14:03\n> Скинь отчёт до пятницы\n\n" +
+            "↪ от Канал (Иван), 07.12 14:03\n> Новости дня\n\n" +
+            "Что думаешь?",
+          mentions: [],
+        },
+      ],
+    ]);
+    const last = tgFrom(f, tg0).at(-1);
+    assert.equal(last.method, "editMessageText");
+    assert.equal(last.message_id, ack);
+    assert.equal(last.text, "📨 4 сообщения приняты BB одним сообщением. Ответ придёт сюда.");
+    assert.equal(last.reply_markup.inline_keyboard[0][0].text, "Открыть чат в BB");
+    assert.equal(tgFrom(f, tg0).filter((x) => x.method === "sendMessage").length, 1, "one acknowledgement message");
+    assert.match(lines.at(-1)!, /batch of 4 messages \(4 parts, 3 forwards\) after \d+ ms, took \d+ ms: sent/);
+    assert.ok(!lines.join().includes("Привет"), "the log never carries the words");
+    for (const [k, v] of f.data)
+      if (k.startsWith("chat:in:") && v.batch !== undefined) {
+        assert.equal(v.state, "done");
+        assert.equal(v.input.text, undefined);
+      }
+  } finally {
+    f.cleanup();
+  }
+});
+test("batch: a lone message is acknowledged at once and the acknowledgement becomes the usual receipt", async () => {
+  const f = await pinnedChat();
+  try {
+    await f.bridge.flush();
+    const tg0 = f.sent.length;
+    queue(f, f.input("Один вопрос", 0));
+    await step(f);
+    age(f, 3000);
+    await step(f);
+    assert.deepEqual(sends(f).at(-1)![1].input, [{ type: "text", text: "Один вопрос", mentions: [] }]);
+    assert.deepEqual(
+      tgFrom(f, tg0).map((x) => [x.method, x.text]),
+      [
+        ["sendMessage", "📨 Принято…"],
+        ["editMessageText", "📨 Сообщение принято BB. Ответ придёт сюда.\n/stop — остановить, /menu — текущий чат."],
+      ],
+    );
+  } finally {
+    f.cleanup();
+  }
+});
+test("batch: never waits more than 20 s after its first message, however the messages keep coming", async () => {
+  const f = await pinnedChat();
+  try {
+    const sends0 = sends(f).length;
+    queue(f, f.input("Первое", 0), Date.now() - 21_000);
+    queue(f, f.input("Свежее", 0), Date.now());
+    await step(f);
+    assert.equal(sends(f).length, sends0 + 1);
+    assert.equal(sends(f).at(-1)![1].input[0].text, "Первое\n\nСвежее");
+  } finally {
+    f.cleanup();
+  }
+});
+test("batch: at most 50 messages; the rest start the next batch with their own acknowledgement", async () => {
+  const f = await pinnedChat();
+  try {
+    await f.bridge.flush();
+    const tg0 = f.sent.length;
+    const sends0 = sends(f).length;
+    for (let i = 1; i <= 55; i++) queue(f, f.input("m" + i, 0));
+    await step(f);
+    assert.equal(sends(f).length, sends0 + 1, "the first 50 go at once");
+    const text = sends(f).at(-1)![1].input[0].text;
+    assert.ok(text.startsWith("m1\n\nm2") && text.endsWith("m50"));
+    await step(f);
+    assert.equal(sends(f).length, sends0 + 1, "the last five wait for quiet");
+    assert.ok(tgFrom(f, tg0).some((x) => x.text === "📨 50 сообщений приняты BB одним сообщением. Ответ придёт сюда."));
+    assert.ok(tgFrom(f, tg0).some((x) => x.text === "📨 Принято 5 сообщений — отправлю одним пакетом."));
+    age(f, 3000);
+    await step(f);
+    assert.equal(sends(f).at(-1)![1].input[0].text, "m51\n\nm52\n\nm53\n\nm54\n\nm55");
+  } finally {
+    f.cleanup();
+  }
+});
+test("batch: a command sends the waiting batch first, then acts; messages after it start a new batch", async () => {
+  const f = await pinnedChat();
+  try {
+    await f.bridge.flush();
+    const tg0 = f.sent.length;
+    const sends0 = sends(f).length;
+    queue(f, f.input("раз", 0));
+    queue(f, f.input("два", 0));
+    queue(f, f.input("/stop", 0));
+    queue(f, f.input("три", 0));
+    await step(f);
+    assert.deepEqual(sends(f).slice(sends0).map((x) => x[1].input[0].text), ["раз\n\nдва"], "the batch before the command goes at once");
+    await step(f);
+    assert.ok(
+      f.sent.slice(tg0).some((x) => /Остановить/.test(String(x.text))),
+      "then the command is handled",
+    );
+    assert.equal(sends(f).length, sends0 + 1, "the message after the command waits for its own batch");
+    age(f, 3000);
+    await step(f);
+    assert.equal(sends(f).at(-1)![1].input[0].text, "три");
+  } finally {
+    f.cleanup();
+  }
+});
+test("batch: an answer to a question card goes at once, after the batch before it", async () => {
+  const f = await pinnedChat();
+  try {
+    f.setQuestions([
+      {
+        id: "int_1",
+        status: "pending",
+        payload: { kind: "user_question", questions: [{ id: "q1", question: "Что дальше?", allowFreeText: true }] },
+      },
+    ]);
+    f.store.put("chat:question:0:77", { threadId: "thr_one", interactionId: "int_1", revision: f.bridge.bindings()[0].revision });
+    const sends0 = sends(f).length;
+    queue(f, f.input("заметка до ответа", 0));
+    queue(f, { ...f.input("Делай второй вариант", 0), replyTo: 77 });
+    await step(f);
+    // The batch before the answer met the open question and was held back, as any message would be.
+    assert.equal(sends(f).length, sends0);
+    await step(f);
+    assert.ok(f.calls.some((c) => c[0] === "resolve"), "the answer reached the question");
+  } finally {
+    f.cleanup();
+  }
+});
+test("batch: an album is one part of the batch and a voice note takes its words in place", async () => {
+  const f = await pinnedChat({ transcribe: async () => "голосом: посмотри оба файла" });
+  try {
+    const sends0 = sends(f).length;
+    queue(f, fwd(f, "Вот макеты"));
+    queue(f, { ...f.input("", 0), files: [photo({ fileId: "a", name: "a.jpg" })], group: "G9" });
+    queue(f, { ...f.input("подпись", 0), files: [photo({ fileId: "b", name: "b.jpg" })], group: "G9" });
+    queue(f, { ...f.input("", 0), voice: { fileId: "v", mime: "audio/ogg", size: 10, duration: 3 } });
+    age(f, 3000);
+    await step(f);
+    assert.deepEqual(sends(f).slice(sends0).map((x) => x[1].input), [
+      [
+        {
+          type: "text",
+          text:
+            "Переслано 1 сообщение из переписки с Анна Смирнова\n\n" +
+            "↪ от Анна Смирнова, 07.12 14:03\n> Вот макеты\n\nподпись\n\nголосом: посмотри оба файла",
+          mentions: [],
+        },
+        { type: "localImage", path: "proj_one/a.jpg" },
+        { type: "localImage", path: "proj_one/b.jpg" },
+      ],
+    ]);
+    assert.ok(
+      f.sent.some((x) => x.text === "📨 3 сообщения приняты BB одним сообщением. Ответ придёт сюда."),
+      "an album counts as one message",
+    );
+  } finally {
+    f.cleanup();
+  }
+});
+test("batch: a send BB misses in passing is tried again; a refusal ends the batch with its acknowledgement saying so", async () => {
+  const f = await pinnedChat();
+  try {
+    const original = f.sdk.threads.send;
+    let fails = 1;
+    f.sdk.threads.send = async (a: any) => {
+      if (fails-- > 0) throw Object.assign(Error("busy"), { status: 503 });
+      return original(a);
+    };
+    const sends0 = sends(f).length;
+    queue(f, f.input("раз", 0));
+    queue(f, f.input("два", 0));
+    age(f, 3000);
+    await step(f);
+    assert.equal(sends(f).length, sends0 + 1, "delivered on the second try");
+    assert.equal((f.bridge.status() as any).sendRetries, 1);
+    f.sdk.threads.send = async () => {
+      throw Object.assign(Error("no"), { status: 400 });
+    };
+    queue(f, f.input("три", 0));
+    queue(f, f.input("четыре", 0));
+    age(f, 3000);
+    await step(f);
+    assert.ok(f.sent.some((x) => x.text === "📨 2 сообщения не отправлены — причина ниже."));
+    assert.ok(f.sent.some((x) => /Не удалось подтвердить действие/.test(String(x.text))));
+    assert.match((f.bridge.status() as any).lastBatch.result, /^error:/);
+  } finally {
+    f.cleanup();
+  }
+});
+test("batch: waiting messages survive a restart and go after it; a batch cut by a restart gives one notice", async () => {
+  const f = await pinnedChat();
+  try {
+    const sends0 = sends(f).length;
+    queue(f, f.input("до рестарта 1", 0));
+    queue(f, f.input("до рестарта 2", 0));
+    await step(f);
+    assert.equal(sends(f).length, sends0);
+    await f.bridge.dispose();
+    const again = new ChatBridge({ ...(f.bridge as any).d });
+    again.recover();
+    age(f, 3000);
+    await again.tick();
+    await Promise.allSettled([...((again as any).work as Set<Promise<void>>)]);
+    assert.equal(sends(f).at(-1)![1].input[0].text, "до рестарта 1\n\nдо рестарта 2");
+    // A batch claimed when BB stopped: one notice for it, not one per message.
+    for (let i = 0; i < 3; i++) {
+      const input = f.input("x" + i, 0);
+      f.store.put("chat:in:" + input.updateId, { input, state: "claimed", at: Date.now(), batch: 999 });
+    }
+    const before = [...f.data.keys()].filter((k) => k.startsWith("chat:out:recovery:")).length;
+    again.recover();
+    assert.equal([...f.data.keys()].filter((k) => k.startsWith("chat:out:recovery:")).length - before, 1);
+    await again.dispose();
+  } finally {
+    f.cleanup();
+  }
+});
+test("batch: an unknown command and a reply leading to another chat are never held in a batch", async () => {
+  const f = fixture({ single: true });
+  try {
+    const bridge = f.bridge as any;
+    f.store.put("chat:msgthread:55", { threadId: "thr_other", projectId: "proj_one", at: Date.now() });
+    assert.equal(bridge.batchable({ input: f.input("/new", 0), state: "pending", at: 0 }), false);
+    assert.equal(bridge.batchable({ input: { ...f.input("ok", 0), replyTo: 55 }, state: "pending", at: 0 }), false);
+    assert.equal(bridge.batchable({ input: { ...f.input("ok", 0), replyTo: 56 }, state: "pending", at: 0 }), true);
+    assert.equal(bridge.batchable({ input: fwd(f, "/start чужой текст"), state: "pending", at: 0 }), true);
+    assert.equal(bridge.batchable({ input: { ...f.input("", 0), callback: "bb:x" }, state: "pending", at: 0 }), false);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("batch review: a 502 or a reset is not retried (BB may have taken it); 503 and refused connections are", async () => {
+  const f = await pinnedChat();
+  try {
+    const original = f.sdk.threads.send;
+    let tries = 0;
+    f.sdk.threads.send = async () => {
+      tries++;
+      throw Object.assign(Error("bad gateway"), { status: 502 });
+    };
+    queue(f, f.input("раз", 0));
+    queue(f, f.input("два", 0));
+    age(f, 3000);
+    await step(f);
+    assert.equal(tries, 1, "no second copy after a 502");
+    tries = 0;
+    let fails = 1;
+    f.sdk.threads.send = async (a: any) => {
+      tries++;
+      if (fails-- > 0) throw Object.assign(Error("refused"), { cause: { code: "ECONNREFUSED" } });
+      return original(a);
+    };
+    queue(f, f.input("три", 0));
+    age(f, 3000);
+    await step(f);
+    assert.equal(tries, 2);
+  } finally {
+    f.cleanup();
+  }
+});
+test("batch review: an extra user taken off the list hears nothing more and the owner's messages are never edited", async () => {
+  const extra = [555];
+  const f = fixture({ single: true, pinned: true, extra });
+  try {
+    await f.bridge.handle(f.input("/project", 0));
+    await f.press("project");
+    await f.bridge.handle(f.input("Первый", 0));
+    await f.bridge.flush();
+    const tg0 = f.sent.length;
+    queue(f, { ...f.input("от второго аккаунта", 0), chatId: 555 });
+    await step(f);
+    assert.equal(f.sent.find((x) => x.text === "📨 Принято…")?.strangerChatId, 555, "the ack goes to the extra chat");
+    extra.length = 0;
+    age(f, 3000);
+    await step(f);
+    assert.deepEqual(f.sent.slice(tg0 + 1).filter((x) => x.method === "editMessageText"), [], "no edit lands in the owner's chat");
+  } finally {
+    f.cleanup();
+  }
+});
+test("batch review: a voice transcript that starts with «/» is words for the agent, never a command", async () => {
+  const f = await pinnedChat({ transcribe: async () => "/new начни заново" });
+  try {
+    const sends0 = sends(f).length;
+    queue(f, { ...f.input("", 0), voice: { fileId: "v", mime: "audio/ogg", size: 1, duration: 1 } });
+    queue(f, f.input("и ещё", 0));
+    age(f, 3000);
+    await step(f);
+    assert.equal(sends(f).length, sends0 + 1);
+    assert.equal(sends(f).at(-1)![1].input[0].text, "/new начни заново\n\nи ещё");
+    assert.equal(f.bridge.bindings()[0].threadId, "thr_one");
+  } finally {
+    f.cleanup();
+  }
+});
+test("batch review: a draft or a menu answer leaves a neutral acknowledgement, not «not sent»", async () => {
+  const f = fixture({ single: true, pinned: true, confirm: true });
+  try {
+    await f.bridge.handle(f.input("/project", 0));
+    await f.press("project");
+    queue(f, f.input("начни с этого", 0));
+    age(f, 3000);
+    await step(f);
+    assert.ok(f.sent.some((x) => x.text === "📨 Принято — ответ бота ниже."));
+    assert.ok(!f.sent.some((x) => /не отправлен/.test(String(x.text))));
+  } finally {
+    f.cleanup();
+  }
+});
+test("batch review: a batch cut by a restart has its acknowledgement edited to say so", async () => {
+  const f = await pinnedChat();
+  try {
+    queue(f, f.input("a", 0));
+    queue(f, f.input("b", 0));
+    await step(f);
+    // BB stops right after the batch was claimed.
+    for (const [k, v] of [...f.data])
+      if (k.startsWith("chat:in:") && v.state === "pending") f.data.set(k, { ...v, state: "claimed", batch: v.input.updateId - (v.input.text === "b" ? 1 : 0) });
+    f.bridge.recover();
+    await f.bridge.flush();
+    assert.equal(f.sent.filter((x) => /BB перезапустился во время отправки/.test(String(x.text))).length, 1);
+    assert.equal(f.sent.at(-2).method, "editMessageText");
+  } finally {
+    f.cleanup();
+  }
+});
+test("batch review: an album still arriving at the end of a batch waits instead of being split", async () => {
+  const f = await pinnedChat();
+  try {
+    const sends0 = sends(f).length;
+    queue(f, f.input("первое", 0), Date.now() - 25_000);
+    queue(f, { ...f.input("", 0), files: [photo({ fileId: "a", name: "a.jpg" })], group: "GT" });
+    await step(f);
+    assert.equal(sends(f).length, sends0, "the 20 s cap waits for the album to settle");
+    queue(f, { ...f.input("", 0), files: [photo({ fileId: "b", name: "b.jpg" })], group: "GT" }, Date.now() - 2000);
+    for (const [k, v] of [...f.data]) if (k.startsWith("chat:in:") && v.input.group === "GT") f.data.set(k, { ...v, at: Date.now() - 2000 });
+    await step(f);
+    assert.equal(sends(f).at(-1)![1].input.length, 3, "words and both photos together");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("batch: a file over 20 MB is left out with a word in its place and in the acknowledgement; the rest goes", async () => {
+  const f = await pinnedChat();
+  try {
+    const sends0 = sends(f).length;
+    queue(f, fwd(f, "Смотри запись"));
+    queue(f, { ...f.input("", 0), files: [doc({ fileId: "big", name: "Запись.mp4", size: 30 * 1048576 })] });
+    queue(f, { ...f.input("и слайды", 0), files: [doc({ fileId: "ok", name: "Слайды.pdf" })] });
+    age(f, 3000);
+    await step(f);
+    assert.equal(sends(f).length, sends0 + 1, "the batch still goes");
+    const input = sends(f).at(-1)![1].input;
+    assert.ok(input[0].text.includes("⚠️ Файл «Запись.mp4» не принят: больше 20 МБ — пришли ссылкой."));
+    assert.ok(input[0].text.includes("> Смотри запись") && input[0].text.includes("и слайды"));
+    assert.deepEqual(input.slice(1).map((x: any) => x.name), ["Слайды.pdf"]);
+    assert.ok(!f.calls.some((c) => c[0] === "upload" && c[1].filename === "Запись.mp4"), "never downloaded");
+    assert.ok(
+      f.sent.some(
+        (x) =>
+          x.text ===
+          "📨 3 сообщения приняты BB одним сообщением. Ответ придёт сюда.\n⚠️ Файл «Запись.mp4» не принят: больше 20 МБ — пришли ссылкой.",
+      ),
+    );
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("local bot api: a 50 MB file is saved on the server and the agent gets its path; small files still attach", async () => {
+  const saved: string[] = [];
+  const f = await pinnedChat({
+    fileLimit: () => 2000 * 1024 * 1024,
+    saveFile: async (file) => {
+      saved.push(file.name);
+      return "/srv/bb-inbox/2026-12-07/" + file.name;
+    },
+  });
+  try {
+    await f.bridge.handle({
+      ...f.input("Посмотри запись", 0),
+      files: [doc({ fileId: "big", name: "Запись.mp4", size: 50 * 1048576 }), doc({ fileId: "s", name: "План.pdf" })],
+    });
+    const input = sends(f).at(-1)![1].input;
+    assert.equal(
+      input[0].text,
+      "Посмотри запись\n\n📎 Файл больше лимита вложений BB (35 МБ) — сохранён на сервере: /srv/bb-inbox/2026-12-07/Запись.mp4 (50.0 МБ)",
+    );
+    assert.deepEqual(input.slice(1).map((x: any) => x.name), ["План.pdf"]);
+    assert.deepEqual(saved, ["Запись.mp4"]);
+    assert.ok(!f.calls.some((c) => c[0] === "upload" && c[1].filename === "Запись.mp4"));
+  } finally {
+    f.cleanup();
+  }
+});
+test("local bot api: the refusal names the 2000 MB limit, and a batch drops only a file over it", async () => {
+  const f = await pinnedChat({ fileLimit: () => 2000 * 1024 * 1024, saveFile: async (x) => "/inbox/" + x.name });
+  try {
+    await f.bridge.handle({ ...f.input("", 0), files: [doc({ name: "huge.iso", size: 2100 * 1048576 })] });
+    assert.ok(texts(f).some((t) => t.startsWith("📎 Telegram отдаёт боту файлы только до 2000 МБ, а этот больше:")));
+    queue(f, f.input("раз", 0));
+    queue(f, { ...f.input("", 0), files: [doc({ fileId: "m", name: "mid.mp4", size: 100 * 1048576 })] });
+    queue(f, { ...f.input("", 0), files: [doc({ fileId: "h", name: "huge2.iso", size: 2100 * 1048576 })] });
+    age(f, 3000);
+    await step(f);
+    const text = sends(f).at(-1)![1].input[0].text;
+    assert.ok(text.includes("⚠️ Файл «huge2.iso» не принят: больше 2000 МБ — пришли ссылкой."));
+    assert.ok(text.includes("сохранён на сервере: /inbox/mid.mp4 (100.0 МБ)"));
+  } finally {
+    f.cleanup();
+  }
+});
+test("chat follows a Conversation Fallback continuation and mirrors its reply", async () => {
+  const f = fixture();
+  try {
+    await f.bridge.handle(f.input("Run"));
+    const plain = f.sdk.plugins.callRpc;
+    f.sdk.plugins.callRpc = async (a: any) =>
+      a.pluginId === "claude-codex-fallback"
+        ? { rootThreadId: "thr_one", activeThreadId: "thr_two" }
+        : plain(a);
+    const listed: string[] = [];
+    const list = f.sdk.threads.events.list;
+    f.sdk.threads.events.list = async (a: any) => {
+      listed.push(a.threadId);
+      return list(a);
+    };
+    f.setEvents([
+      { seq: 1, type: "item/completed", scope: { kind: "turn", turnId: "t" }, data: { item: { type: "agentMessage", text: "Ответ из продолжения" } } },
+      { seq: 2, type: "turn/completed", scope: { kind: "turn", turnId: "t" }, data: { status: "completed" } },
+    ]);
+    await f.bridge.observe();
+    await f.bridge.observe();
+    await f.bridge.flush();
+    assert.ok(listed.includes("thr_two"));
+    assert.ok(!listed.includes("thr_one"));
+    assert.equal(f.sent.filter((x) => x.text === "Ответ из продолжения").length, 1);
+    const bound = [...f.data].find(([k]) => k.startsWith("chat:binding:"))?.[1];
+    assert.equal(bound.threadId, "thr_two");
+  } finally {
+    f.cleanup();
+  }
+});
+test("without Conversation Fallback the binding stays put", async () => {
+  const f = fixture();
+  try {
+    await f.bridge.handle(f.input("Run"));
+    f.sdk.plugins.callRpc = async () => { throw new Error("plugin not installed"); };
+    await f.bridge.observe();
+    const bound = [...f.data].find(([k]) => k.startsWith("chat:binding:"))?.[1];
+    assert.equal(bound.threadId, "thr_one");
   } finally {
     f.cleanup();
   }

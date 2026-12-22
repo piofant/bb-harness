@@ -1,0 +1,40 @@
+{
+  "name": "bb-plugin-select-reply",
+  "version": "0.1.0",
+  "type": "module",
+  "engines": {
+    "bb": ">=0.50",
+    "bbPluginSdk": ">=0.6.157"
+  },
+  "bb": {
+    "name": "Ответ по выделению",
+    "description": "Выдели текст в ответе агента и сразу печатай: цитата и твой комментарий уходят в композер, без кликов.",
+    "branding": {
+      "icon": "MessageSquareQuote"
+    },
+    "server": "./server.ts",
+    "app": "./app.tsx"
+  },
+  "dependencies": {
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.157",
+    "@types/better-sqlite3": "^7.6.12",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "better-sqlite3": "^12.0.0",
+    "hono": "^4.11.9",
+    "jsdom": "^26.1.0",
+    "typescript": "^5.7.0",
+    "vitest": "^3.2.4"
+  },
+  "description": "Select text in an agent reply and start typing: the quote and your comment go to the composer.",
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "build": "bb plugin build"
+  },
+  "license": "MIT"
+}

@@ -249,6 +249,10 @@ export function topicName(p: Project) {
 }
 /** Telegram's cloud Bot API hands a bot files up to 20 MB; a bigger one never downloads. */
 export const TELEGRAM_FILE_LIMIT = 20 * 1024 * 1024;
+/** A local Telegram Bot API server (--local) hands a bot files up to 2000 MB, straight from its disk. */
+export const LOCAL_FILE_LIMIT = 2000 * 1024 * 1024;
+/** BB takes attachments up to 35 MB; a bigger file is saved on the server and named to the agent by its path. */
+export const BB_ATTACHMENT_LIMIT = 35 * 1024 * 1024;
 export class TelegramFailure extends Error {
   constructor(
     public code: string,

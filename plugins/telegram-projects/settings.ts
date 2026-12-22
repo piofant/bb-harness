@@ -9,6 +9,7 @@ export const preferencesSchema = z
     layout: z.enum(["topics", "single"]).optional(),
     doneOnlyMine: z.boolean().optional(),
     pinnedChat: z.boolean().optional(),
+    extraUsers: z.string().max(500).optional(),
     deleteTopics: z.boolean(),
     hideWithFolders: z.boolean(),
     reportMode: z.enum(["full", "summary"]),
@@ -25,6 +26,19 @@ export const preferencesSchema = z
       .refine((v) => new URL(v).protocol === "https:", "https_required"),
   })
   .strict();
+/** «Доп. пользователи»: Telegram ids separated by commas or spaces; anything else is dropped. */
+export function parseExtraUsers(value: unknown): number[] {
+  if (typeof value !== "string") return [];
+  return [
+    ...new Set(
+      value
+        .split(/[\s,;]+/)
+        .filter((x) => /^\d{1,15}$/.test(x))
+        .map(Number)
+        .filter((n) => Number.isSafeInteger(n) && n > 0),
+    ),
+  ];
+}
 export const diagnosisSchema = z.object({
   valid: z.boolean(),
   sameBot: z.boolean(),
@@ -39,6 +53,8 @@ export async function diagnose(
   token: string,
   request: typeof fetch = fetch,
   expectedBot?: number,
+  /** The Bot API the bot works through: the cloud or a local server. */
+  base = "https://api.telegram.org",
 ): Promise<Diagnosis> {
   const d: Diagnosis = {
     valid: false,
@@ -54,7 +70,7 @@ export async function diagnose(
   async function call(method: string) {
     try {
       const r = await request(
-        `https://api.telegram.org/bot${token}/${method}`,
+        `${base}/bot${token}/${method}`,
         { method: "POST", signal: AbortSignal.timeout(15000) },
       );
       const data = (await r.json()) as any;

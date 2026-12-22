@@ -18,7 +18,8 @@ process.removeAllListeners("warning");
 
 const { spawn, spawnSync } = require("node:child_process");
 const { DatabaseSync } = require("node:sqlite");
-const { existsSync, readFileSync, realpathSync } = require("node:fs");
+const { randomBytes } = require("node:crypto");
+const { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync } = require("node:fs");
 const { constants: { signals } } = require("node:os");
 const { homedir } = require("node:os");
 const { dirname, join } = require("node:path");
@@ -274,6 +275,85 @@ function main() {
   const outputDrainWaiters = [];
   const geminiHome = process.env.GEMINI_HOME || join(homedir(), ".gemini");
   const promptHooksPath = join(geminiHome, "config", "prompt_hooks.json");
+  const steerQueueDir = join(geminiHome, "config", "bb-steer-queue");
+  const STEER_SESSION_ID_RE = /^[A-Za-z0-9._-]+$/;
+  const MAX_STEER_FOLLOWUPS = 20;
+  let nextSteerFollowupId = -1;
+
+  const isSafeSteerSessionId = (id) =>
+    typeof id === "string" && id.length > 0 && id !== "." && id !== ".." && STEER_SESSION_ID_RE.test(id);
+
+  const isCompactPrompt = (prompt) => {
+    if (!Array.isArray(prompt)) return false;
+    let text = prompt
+      .filter((b) => b && b.type === "text" && typeof b.text === "string")
+      .map((b) => b.text)
+      .join("\\n");
+    if (text.trimStart().startsWith("<system_instructions>")) {
+      const end = text.indexOf("</system_instructions>");
+      if (end >= 0) text = text.slice(end + "</system_instructions>".length);
+    }
+    return text.trim().startsWith("/compact");
+  };
+
+  const drainSteerQueue = (sessionId) => {
+    if (!isSafeSteerSessionId(sessionId)) return [];
+    const queuePath = join(steerQueueDir, sessionId + ".jsonl");
+    if (!existsSync(queuePath)) return [];
+    const drainingPath = join(
+      steerQueueDir,
+      sessionId + ".draining." + process.pid + "." + randomBytes(6).toString("hex") + ".jsonl",
+    );
+    try {
+      renameSync(queuePath, drainingPath);
+    } catch (err) {
+      if (err && err.code === "ENOENT") return [];
+      return [];
+    }
+    let raw = "";
+    try {
+      raw = readFileSync(drainingPath, "utf8");
+    } catch {
+      return [];
+    } finally {
+      try { unlinkSync(drainingPath); } catch {}
+    }
+    const entries = [];
+    for (const l of raw.split(/\\r?\\n/u)) {
+      if (!l.trim()) continue;
+      try {
+        const parsed = JSON.parse(l);
+        if (
+          parsed &&
+          typeof parsed === "object" &&
+          typeof parsed.clientRequestId === "string" &&
+          typeof parsed.text === "string" &&
+          typeof parsed.createdAt === "number"
+        ) {
+          entries.push(parsed);
+        }
+      } catch {}
+    }
+    return entries;
+  };
+
+  const appendSteerAck = (sessionId, ids) => {
+    if (!isSafeSteerSessionId(sessionId) || ids.length === 0) return;
+    try {
+      mkdirSync(steerQueueDir, { recursive: true, mode: 0o700 });
+      const ackPath = join(steerQueueDir, sessionId + ".ack.jsonl");
+      const now = Date.now();
+      const payload =
+        ids.map((clientRequestId) => JSON.stringify({ clientRequestId, via: "wrapper", acceptedAt: now })).join("\\n") +
+        "\\n";
+      appendFileSync(ackPath, payload, { encoding: "utf8", mode: 0o600 });
+    } catch {}
+  };
+
+  const clearSteerQueueFile = (sessionId) => {
+    if (!isSafeSteerSessionId(sessionId)) return;
+    try { unlinkSync(join(steerQueueDir, sessionId + ".jsonl")); } catch {}
+  };
   let acceptingClientInput = true;
   let extractionErrorLogged = false;
   let rlOutClosed = false;
@@ -284,6 +364,30 @@ function main() {
   const errorMessage = (err) => err?.message || String(err);
   const logWrapperError = (err) => {
     process.stderr.write(\`[agy-acp-wrapper] \${errorMessage(err)}\\n\`);
+  };
+  // A server stopped mid-compaction leaves a RUNNING checkpoint in the session DB, and every
+  // later prompt then fails with "could not find doneCh for checkpoint". The optional
+  // repair script (installed next to the real server) fixes the DB before the server opens it;
+  // it skips a DB another process holds. Any failure loads the session as is.
+  const sessionRepairScript = join(dirname(realBin), "agy_session_repair.py");
+  const repairSessionBeforeLoad = (sessionId) => {
+    // Session ids are UUIDs; anything else (dots, slashes) never reaches the script.
+    if (typeof sessionId !== "string" || !/^[A-Za-z0-9-]{8,128}$/.test(sessionId)) return;
+    if (!existsSync(sessionRepairScript)) return;
+    try {
+      const res = spawnSync("python3", [sessionRepairScript, "fix", sessionId, "--on-load"], {
+        encoding: "utf8",
+        timeout: 15_000, // up to 8 s waiting for a timer pass, then the repair itself
+        env: process.env,
+      });
+      if (res.error) logWrapperError(res.error);
+      else if (res.stdout && !res.stdout.includes('"result": "clean"') && !res.stdout.includes('"result": "missing"')) {
+        // repaired, skipped (e.g. nothing to build from) or a failed check: worth a log line.
+        process.stderr.write(\`[agy-acp-wrapper] session repair: \${res.stdout.trim()}\\n\`);
+      }
+    } catch (err) {
+      logWrapperError(err);
+    }
   };
   const logExtractionError = (err) => {
     if (extractionErrorLogged) return;
@@ -324,6 +428,283 @@ function main() {
   };
 
   let pump = () => {};
+
+  // Gemini writes file links as [name](file:///abs/path), which bb does not open; a plain
+  // absolute path does. Text arrives in ~80-character chunks, so a chunk tail that could be
+  // the start of such a link is held back and prepended to the session's next chunk of the
+  // same message, or flushed before any other line for that session (tool call, response to
+  // session/prompt|load|resume) and when the agent's output ends.
+  // "](file:////" (one slash more) so that a tail ending in "](file:///" waits for the next
+  // character: four slashes are a UNC host (file:////host/share) and are left alone.
+  const FILE_LINK_PREFIX = "](file:////";
+  const fileLinkCarry = new Map(); // sessionId -> { text, template }
+  const END_OF_OUTPUT = Symbol("end-of-output");
+  const isTextChunk = (msg) =>
+    msg?.method === "session/update" &&
+    typeof msg.params?.sessionId === "string" &&
+    msg.params.update?.sessionUpdate === "agent_message_chunk" &&
+    msg.params.update.content?.type === "text" &&
+    typeof msg.params.update.content.text === "string";
+  const rewriteFileLinks = (text) => text.replace(/\\]\\(file:\\/\\/(?=\\/(?!\\/))/g, "](");
+  const fileLinkTail = (text) => {
+    for (let n = Math.min(FILE_LINK_PREFIX.length - 1, text.length); n > 0; n -= 1) {
+      if (FILE_LINK_PREFIX.startsWith(text.slice(-n))) return n;
+    }
+    return 0;
+  };
+  // The template may be stored as a held chunk's envelope, so never mutate it.
+  const withText = (template, text) => {
+    const msg = JSON.parse(JSON.stringify(template));
+    msg.params.update.content.text = text;
+    return JSON.stringify(msg);
+  };
+  const flushFileLinkCarry = (sessionId) => {
+    const held = fileLinkCarry.get(sessionId);
+    if (!held) return;
+    fileLinkCarry.delete(sessionId);
+    pipeLine(process.stdout, rlOut, withText(held.template, held.text) + "\\n");
+  };
+  const flushAllFileLinkCarry = () => {
+    for (const sessionId of [...fileLinkCarry.keys()]) flushFileLinkCarry(sessionId);
+  };
+  // Returns the line to forward for a text chunk, or null when the whole chunk is held back.
+  const rewriteTextChunk = (msg, line) => {
+    const sessionId = msg.params.sessionId;
+    let held = fileLinkCarry.get(sessionId);
+    // A held tail belongs to its own message; never glue it into another one.
+    if (held && held.template.params.update.messageId !== msg.params.update.messageId) {
+      flushFileLinkCarry(sessionId);
+      held = undefined;
+    }
+    fileLinkCarry.delete(sessionId);
+    const original = msg.params.update.content.text;
+    // Cut the undecided tail first: rewriting it early would turn "](file:///" + "/host"
+    // into "](//host". A held tail is a strict prefix of a link, so it never needs rewriting.
+    const text = (held ? held.text : "") + original;
+    const keep = fileLinkTail(text);
+    if (keep > 0) fileLinkCarry.set(sessionId, { text: text.slice(-keep), template: msg });
+    const out = rewriteFileLinks(text.slice(0, text.length - keep));
+    if (!out) return null;
+    return !held && keep === 0 && out === original ? line : withText(msg, out);
+  };
+
+  // Gemini narrates its work between tool calls, and about one status in seven comes out in
+  // English ("Running tsc…"), while the user reads Russian. Text with a few Cyrillic letters
+  // streams at once. Text with no Cyrillic is held: if it is a short status that ends at a tool
+  // call, it is sent as a thought (folded like Gemini's own reasoning); otherwise it stays a
+  // message. Held text never waits long: undecided text goes out after a short pause, English
+  // after a longer one. The server's own English error texts (quota, account check, lost
+  // session, MCP) get a Russian first line with what to do; the original stays below.
+  const RU_LETTERS_TO_STREAM = 5;
+  const UNDECIDED_IDLE_MS = 1500;
+  const ENGLISH_IDLE_MS = 10000;
+  const STATUS_MAX_CHARS = 400; // longer English text, or several paragraphs, is an answer
+  const PROBE_MAX_CHARS = 6000;
+  const messageState = new Map(); // sessionId -> { phase: "probe" | "stream", text, template, timer }
+  const proseLetters = (text) => {
+    const stripped = text
+      .replace(/(\\x60\\x60\\x60|~~~)[\\s\\S]*?(\\1|$)/g, " ")
+      .replace(/\\x60[^\\x60]*\\x60/g, " ")
+      .replace(/^(?: {4}|\\t).*$/gm, " ")
+      .replace(/\\[[^\\]]*\\]\\([^)]*\\)/g, " ")
+      .replace(/https?:\\/\\/\\S+/g, " ")
+      .replace(/\\/[\\w./-]+/g, " ")
+      .replace(/[\\w-]+\\.[A-Za-z]{1,5}\\b/g, " ") // file names
+      .replace(/\\b[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)+\\b/g, " ") // kebab-case, snake_case
+      .replace(/\\b[a-z]+[A-Z][A-Za-z0-9]*\\b/g, " "); // camelCase
+    const cyr = (stripped.match(/[\\u0400-\\u04FF]/g) || []).length;
+    const lat = (stripped.match(/[A-Za-z]/g) || []).length;
+    return { cyr, lat };
+  };
+  const looksRussian = ({ cyr, lat }) => cyr >= RU_LETTERS_TO_STREAM && cyr >= 0.1 * (cyr + lat);
+  const looksEnglish = ({ cyr, lat }) => lat >= 3 && cyr < 0.1 * (cyr + lat);
+  const isShortStatus = (text) => text.trim().length <= STATUS_MAX_CHARS && !/\\n\\s*\\n/.test(text.trim());
+  const RU_UNITS = { day: "дн.", days: "дн.", hour: "ч", hours: "ч", minute: "мин", minutes: "мин", second: "с", seconds: "с" };
+  const ruDuration = (text) =>
+    text
+      .replace(/(\\d+(?:\\.\\d+)?) (days?|hours?|minutes?|seconds?)/g, (_, n, unit) => n + " " + RU_UNITS[unit])
+      .replace(/,? and /g, " ")
+      .replace(/, /g, " ");
+  // Only the start of a short message is matched, so an answer that merely mentions an
+  // error is left alone.
+  const providerErrorLead = (text) => {
+    const t = text.trim();
+    if (t.length > 2000) return null;
+    const head = t.slice(0, 300);
+    if (t.startsWith("Usage Limit Reached")) {
+      const inDelay = t.match(/reset in ([^\\n]+?)(?:\\.(?=\\s|$)|$)/m);
+      const onDate = t.match(/reset on ([^\\n]+?)\\.?$/m);
+      const when = inDelay ? ", сброс через " + ruDuration(inDelay[1]) : onDate ? ", сброс " + onDate[1] : "";
+      return "⚠️ Квота Gemini на этот период кончилась" + when + ". Продолжить сейчас можно в Codex.";
+    }
+    const execError = t.startsWith("Agent execution error:");
+    if (execError && /Verify your account/i.test(head)) {
+      return "⚠️ Google просит подтвердить аккаунт Antigravity (ошибка 403): пройди проверку в приложении Antigravity и повтори сообщение.";
+    }
+    if (t.startsWith("Agent connection was lost") || (execError && /could not find doneCh|Failed to rebuild agent|Session not found/.test(head))) {
+      return "⚠️ Сессия Gemini оборвалась на стороне провайдера. Повтори сообщение; не поможет — продолжи в новом треде или в Codex.";
+    }
+    const mcp = t.match(/^The MCP server '([^']+)' failed to initialize/);
+    if (mcp) return "⚠️ Не запустился MCP-сервер «" + mcp[1] + "», Gemini работает без него.";
+    if (execError) return "⚠️ Gemini завершил ход с ошибкой провайдера, подробности ниже.";
+    return null;
+  };
+  const emitTextAs = (template, text, kind) => {
+    const msg = JSON.parse(JSON.stringify(template));
+    msg.params.update.sessionUpdate = kind;
+    msg.params.update.content.text = text;
+    pipeLine(process.stdout, rlOut, JSON.stringify(msg) + "\\n");
+  };
+  // Streams text through the file-link rewriter (which may hold a short tail).
+  const streamText = (template, text, line) => {
+    const msg = JSON.parse(JSON.stringify(template));
+    msg.params.update.content.text = text;
+    const out = rewriteTextChunk(msg, line ?? JSON.stringify(msg));
+    if (out !== null) pipeLine(process.stdout, rlOut, out + "\\n");
+  };
+  const clearTimer = (state) => {
+    if (state?.timer) clearTimeout(state.timer);
+    if (state) state.timer = null;
+  };
+  // An exhausted quota arrives as an ordinary message ("Usage Limit Reached … will reset in
+  // 2 days, 11 hours.") followed by a normal end of turn, so bb records a finished turn and the
+  // conversation-fallback plugin never hands the chat to Codex. When that message is the last
+  // text of a session/prompt reply, the reply becomes a JSON-RPC error carrying the Russian
+  // lead and the original text (the reset time is parsed from it). History replayed by
+  // session/load keeps such messages as text.
+  const quotaReplies = new Map(); // sessionId -> error message for the pending session/prompt reply
+  const isQuotaText = (text) => {
+    const t = text.trim();
+    return t.startsWith("Usage Limit Reached") && t.length <= 2000;
+  };
+  const takeQuotaReply = (sessionId) => {
+    const state = messageState.get(sessionId);
+    if (state?.phase !== "probe" || !isQuotaText(state.text)) return;
+    messageState.delete(sessionId);
+    clearTimer(state);
+    quotaReplies.set(sessionId, providerErrorLead(state.text) + "\\n\\n" + state.text.trim());
+  };
+  // Held text that saw no boundary for a while goes out as a normal message; the rest of
+  // that message streams.
+  const releaseHeld = (sessionId) => {
+    const state = messageState.get(sessionId);
+    if (!state || state.phase !== "probe") return;
+    // A quota message waits for the reply it will turn into an error.
+    if (isQuotaText(state.text) && sessionBusy(sessionId)) {
+      clearTimer(state);
+      return;
+    }
+    clearTimer(state);
+    const text = state.text;
+    messageState.set(sessionId, { phase: "stream", text: "", template: state.template, timer: null });
+    if (text) streamText(state.template, text, null);
+  };
+  const armTimer = (sessionId, state, ms) => {
+    clearTimer(state);
+    state.timer = setTimeout(() => releaseHeld(sessionId), ms);
+    state.timer.unref?.();
+  };
+  // A message ends at any other line for its session; cause says what ended it.
+  const endMessage = (sessionId, cause) => {
+    const state = messageState.get(sessionId);
+    // A quota message waits for its reply through usage and command updates; a tool call or new
+    // text means the turn went on, so it is shown as a message.
+    if (cause === "other" && state?.phase === "probe" && isQuotaText(state.text) && sessionBusy(sessionId)) return;
+    messageState.delete(sessionId);
+    clearTimer(state);
+    if (state?.phase === "probe" && state.text) {
+      const english = looksEnglish(proseLetters(state.text));
+      const text = rewriteFileLinks(state.text);
+      if (english && cause === "tool_call" && isShortStatus(state.text)) {
+        emitTextAs(state.template, text, "agent_thought_chunk");
+        return;
+      }
+      const lead = english ? providerErrorLead(state.text) : null;
+      emitTextAs(state.template, lead ? lead + "\\n\\n" + text : text, "agent_message_chunk");
+      return;
+    }
+    flushFileLinkCarry(sessionId);
+  };
+  const onTextChunk = (msg, line) => {
+    const sessionId = msg.params.sessionId;
+    let state = messageState.get(sessionId);
+    if (state && state.template.params.update.messageId !== msg.params.update.messageId) {
+      endMessage(sessionId, "message");
+      state = undefined;
+    }
+    if (state?.phase === "stream") {
+      state.template = msg;
+      streamText(msg, msg.params.update.content.text, line);
+      return;
+    }
+    const text = (state ? state.text : "") + msg.params.update.content.text;
+    const letters = proseLetters(text);
+    if (looksRussian(letters) || text.length > PROBE_MAX_CHARS || !sessionBusy(sessionId)) {
+      clearTimer(state);
+      messageState.set(sessionId, { phase: "stream", text: "", template: msg, timer: null });
+      streamText(msg, text, state ? null : line);
+      return;
+    }
+    // The deadline runs from the first held chunk and is not extended by later ones; it only
+    // changes when the text turns out to be English (which may wait longer to be folded).
+    const kind = looksEnglish(letters) ? "english" : "undecided";
+    const next = { phase: "probe", text, template: msg, timer: state?.timer ?? null, timerKind: state?.timerKind };
+    messageState.set(sessionId, next);
+    if (!next.timer || next.timerKind !== kind) {
+      armTimer(sessionId, next, kind === "english" ? ENGLISH_IDLE_MS : UNDECIDED_IDLE_MS);
+      next.timerKind = kind;
+    }
+  };
+  // When any step fails (a command timeout, an MCP error, a refused steer), the server marks every
+  // open tool call as failed and attaches that step's error. File reads stay open until the end of
+  // the turn, so reads that had finished were shown as failed. A failed update
+  // for an open read whose error names neither the read's path nor its file name is passed on as
+  // completed; the read stays tracked, since the server may flush it again later in the turn.
+  const openReads = new Map(); // sessionId + " " + toolCallId -> { sessionId, path }
+  const TERMINAL_TOOL_STATUSES = new Set(["completed", "failed", "cancelled"]);
+  const fixReadFlush = (msg) => {
+    const u = msg.params?.update;
+    if (!u || typeof u.toolCallId !== "string") return null;
+    if (u.sessionUpdate !== "tool_call" && u.sessionUpdate !== "tool_call_update") return null;
+    const key = msg.params.sessionId + " " + u.toolCallId;
+    const known = openReads.get(key);
+    if (!TERMINAL_TOOL_STATUSES.has(u.status)) {
+      if (u.kind === "read" || known) {
+        const path = u.locations?.[0]?.path || known?.path || "";
+        openReads.set(key, { sessionId: msg.params.sessionId, path });
+      }
+      return null;
+    }
+    if (!known) return null;
+    if (u.status !== "failed" || !known.path) {
+      openReads.delete(key);
+      return null;
+    }
+    const output = (typeof u.rawOutput === "string" ? u.rawOutput : JSON.stringify(u.rawOutput ?? "")) + JSON.stringify(u.content ?? "");
+    const fileName = known.path.slice(known.path.lastIndexOf("/") + 1);
+    if (output.includes(known.path) || (fileName && output.includes(fileName))) {
+      openReads.delete(key);
+      return null; // the read's own error
+    }
+    const out = JSON.parse(JSON.stringify(msg));
+    out.params.update.status = "completed";
+    delete out.params.update.rawOutput;
+    delete out.params.update.content;
+    return JSON.stringify(out);
+  };
+  const forgetReads = (sessionId) => {
+    for (const [id, read] of openReads) if (read.sessionId === sessionId) openReads.delete(id);
+  };
+  // Only the start of a tool (or its permission prompt) marks the text before it as a status;
+  // tool_call_update can come from a tool still running in the background.
+  const TOOL_BOUNDARY_UPDATES = new Set(["tool_call"]);
+  // Text is held only while a request for its session is in flight; a late chunk after the
+  // reply streams at once instead of waiting into the next turn.
+  const sessionBusy = (sessionId) => {
+    for (const request of pendingClientRequests.values()) if (request?.sessionId === sessionId) return true;
+    return false;
+  };
+
   const pipeLine = (dest, rl, data) => {
     if (dest === process.stdout && outputAbandoned) return true;
     const written = dest.write(data);
@@ -377,11 +758,73 @@ function main() {
     }
   };
 
-  const handlePromptResponse = (sessionId, line) => {
+  const handlePromptResponse = (request, msg, line) => {
+    const sessionId = request?.sessionId ?? null;
+    const finishPromptResponse = (usage) => {
+      emitUsageUpdate(sessionId, usage);
+
+      const quota = sessionId ? quotaReplies.get(sessionId) : undefined;
+      if (sessionId) quotaReplies.delete(sessionId);
+      if (quota !== undefined && !msg?.error && msg?.result?.stopReason === "end_turn") {
+        const failedId = request?.originalId !== undefined ? request.originalId : msg?.id;
+        pipeLine(
+          process.stdout,
+          rlOut,
+          JSON.stringify({ jsonrpc: "2.0", id: failedId, error: { code: -32000, message: quota } }) + "\\n",
+        );
+        return;
+      }
+
+      if (
+        sessionId &&
+        !request?.isCompact &&
+        !msg?.error &&
+        msg?.result?.stopReason === "end_turn"
+      ) {
+        const steers = drainSteerQueue(sessionId);
+        if (steers.length > 0) {
+          const followupCount = request?.followupCount ?? 0;
+          if (followupCount < MAX_STEER_FOLLOWUPS) {
+            appendSteerAck(sessionId, steers.map((e) => e.clientRequestId));
+            const syntheticId = nextSteerFollowupId--;
+            const body =
+              steers.length === 1
+                ? steers[0].text
+                : steers.map((e, i) => "[" + (i + 1) + "] " + e.text).join("\\n\\n");
+            pendingClientRequests.set(syntheticId, {
+              method: "session/prompt",
+              sessionId,
+              originalId: request.originalId,
+              followupCount: followupCount + 1,
+              isCompact: false,
+            });
+            pipeLine(
+              child.stdin,
+              rlOut,
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: syntheticId,
+                method: "session/prompt",
+                params: {
+                  sessionId,
+                  prompt: [{ type: "text", text: body }],
+                },
+              }) + "\\n",
+            );
+            return;
+          }
+          process.stderr.write("[agy-acp-wrapper] steer follow-up cap reached (" + MAX_STEER_FOLLOWUPS + "); settling turn\\n");
+        }
+      }
+
+      const originalId = request?.originalId !== undefined ? request.originalId : msg?.id;
+      const outLine = msg && msg.id !== originalId ? JSON.stringify({ ...msg, id: originalId }) : line;
+      pipeLine(process.stdout, rlOut, outLine + "\\n");
+    };
+
     const first = readUsage(sessionId);
     if (!first?.busy) {
-      emitUsageUpdate(sessionId, first?.usage);
-      pipeLine(process.stdout, rlOut, line + "\\n");
+      finishPromptResponse(first?.usage);
       return;
     }
 
@@ -391,8 +834,7 @@ function main() {
       const next = readUsage(sessionId);
       if (!next?.busy || retries >= 2) {
         pumpBlocked = false;
-        emitUsageUpdate(sessionId, next?.usage);
-        pipeLine(process.stdout, rlOut, line + "\\n");
+        finishPromptResponse(next?.usage);
         pump();
         resolveOutputDrainWaiters();
         return;
@@ -416,11 +858,20 @@ function main() {
             logWrapperError(err);
           }
         }
+        if (msg?.method === "session/cancel" && msg.params?.sessionId) {
+          clearSteerQueueFile(msg.params.sessionId);
+        }
+        if (msg?.method === "session/load" || msg?.method === "session/resume") {
+          repairSessionBeforeLoad(msg.params?.sessionId);
+        }
         if (msg && msg.method !== undefined && msg.id !== undefined) {
           const trackedMethods = new Set(["session/prompt", "session/load", "session/resume"]);
           pendingClientRequests.set(msg.id, {
             method: msg.method,
             sessionId: trackedMethods.has(msg.method) ? msg.params?.sessionId ?? null : null,
+            originalId: msg.id,
+            followupCount: 0,
+            isCompact: msg.method === "session/prompt" ? isCompactPrompt(msg.params?.prompt) : false,
           });
         }
       } catch {}
@@ -435,7 +886,10 @@ function main() {
 
   const rlOut = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
   rlOut.on("close", () => {
+    // Flush held link tails only after every queued line has been processed.
+    outQueue.push(END_OF_OUTPUT);
     rlOutClosed = true;
+    pump();
     resolveOutputDrainWaiters();
   });
   rlOut.on("line", (line) => {
@@ -458,6 +912,11 @@ function main() {
   };
 
   const processLine = (line) => {
+    if (line === END_OF_OUTPUT) {
+      for (const sessionId of [...messageState.keys()]) endMessage(sessionId, "end");
+      flushAllFileLinkCarry();
+      return;
+    }
     if (!line.trim()) {
       pipeLine(process.stdout, rlOut, line + "\\n");
     } else {
@@ -474,11 +933,28 @@ function main() {
         const request = isResponse ? pendingClientRequests.get(msg.id) : null;
         if (isResponse) pendingClientRequests.delete(msg.id);
 
+        // Text held from this session (a reply, or history replayed by session/load) ends here.
+        // Only an ordinary end of turn becomes an error: a cancelled turn or the server's own error
+        // keeps the quota text as a message.
+        if (isResponse && request?.method === "session/prompt" && request.sessionId && !msg.error && msg.result?.stopReason === "end_turn") {
+          takeQuotaReply(request.sessionId);
+        }
+        if (isResponse && request?.sessionId) endMessage(request.sessionId, "response");
+        if (isResponse && request?.sessionId) forgetReads(request.sessionId);
         if (isResponse && request?.method === "session/prompt") {
-          handlePromptResponse(request.sessionId, line);
+          handlePromptResponse(request, msg, line);
+        } else if (isTextChunk(msg)) {
+          onTextChunk(msg, line);
         } else {
+          // Gemini's own thoughts run alongside a message and do not end it.
+          const kind = msg.params?.update?.sessionUpdate;
+          if (msg.params?.sessionId && kind !== "agent_thought_chunk") {
+            const toolBoundary = TOOL_BOUNDARY_UPDATES.has(kind) || msg.method === "session/request_permission";
+            endMessage(msg.params.sessionId, toolBoundary ? "tool_call" : "other");
+          }
           // Forward the child line before deriving any intermediate usage event.
-          pipeLine(process.stdout, rlOut, line + "\\n");
+          const fixedRead = msg.method === "session/update" ? fixReadFlush(msg) : null;
+          pipeLine(process.stdout, rlOut, (fixedRead ?? line) + "\\n");
           if (msg.method === "session/update") {
             const updateKind = msg.params?.update?.sessionUpdate;
             if (updateKind === "tool_call" || updateKind === "plan") {

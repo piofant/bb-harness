@@ -1,0 +1,38 @@
+{
+  "name": "bb-plugin-autopick",
+  "version": "0.1.0",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "bb": ">=0.51",
+    "bbPluginSdk": ">=0.6.255"
+  },
+  "bb": {
+    "name": "Автовыбор модели",
+    "description": "Кнопка «Авто» и Alt+Enter: сообщение уходит на Opus, Sonnet или Codex по сложности. Оценку делает Haiku за пару секунд.",
+    "branding": {
+      "icon": "Workflow"
+    },
+    "server": "./server.ts",
+    "app": "./app.tsx"
+  },
+  "dependencies": {
+    "zod": "^4.6.5"
+  },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.255",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "sonner": "^2.0.8",
+    "typescript": "^5.7.0",
+    "vitest": "3.2.7"
+  },
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "build": "bb plugin build"
+  },
+  "description": "Auto model pick per message: Sonnet, Codex or Opus by difficulty, scored by Haiku.",
+  "license": "MIT"
+}

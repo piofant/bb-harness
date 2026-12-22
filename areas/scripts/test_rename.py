@@ -34,6 +34,8 @@ class TitleTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 title_for({'createdAt': 1791456880}, task, 'личное')
 
+ROOT = {'parentThreadId': None, 'visibility': 'visible'}
+
 class AutoTitleTests(unittest.TestCase):
     def test_generated_title_on_first_prompt(self):
         self.assertTrue(is_bb_auto_title(GENERATED, []))
@@ -45,6 +47,22 @@ class AutoTitleTests(unittest.TestCase):
     def test_missing_data_is_fail_closed(self):
         self.assertFalse(is_bb_auto_title(None, None))
         self.assertFalse(is_bb_auto_title(GENERATED, None))
+    def test_spawn_into_existing_environment_is_auto(self):
+        # Тред в уже готовой среде: bb генерирует название молча, без события thread-provisioning.
+        start = {'type': 'client/thread/start', 'data': {'source': 'spawn', 'initiator': 'user'}}
+        self.assertTrue(is_bb_auto_title([request('spawn'), start, {'type': 'thread/identity'}], [], ROOT))
+    def test_existing_environment_child_or_hidden_keeps_title(self):
+        # Агенты и плагины запускают с --title дочерние или скрытые треды — их название не трогаем.
+        start = {'type': 'client/thread/start', 'data': {'source': 'spawn', 'initiator': 'user'}}
+        for thread in ({'parentThreadId': 'thr_p', 'visibility': 'visible'}, {'visibility': 'hidden'}, None):
+            self.assertFalse(is_bb_auto_title([start], [], thread))
+    def test_existing_environment_needs_user_spawn(self):
+        for data in ({'source': 'spawn', 'initiator': 'thread'}, {'source': 'fork', 'initiator': 'user'}, 'x'):
+            self.assertFalse(is_bb_auto_title([{'type': 'client/thread/start', 'data': data}], [], ROOT))
+    def test_provisioning_without_generated_title_is_manual(self):
+        start = {'type': 'client/thread/start', 'data': {'source': 'spawn', 'initiator': 'user'}}
+        prov = {'type': 'system/thread-provisioning', 'data': {'entries': [{'metadata': {'titleGenerated': False}}]}}
+        self.assertFalse(is_bb_auto_title([start, prov], [], ROOT))
     def test_malformed_data_is_fail_closed(self):
         for events in ('oops', [1, 'x', None], [{'type': 'system/thread-provisioning', 'data': 'x'}],
                        [{'type': 'system/thread-provisioning', 'data': {'entries': [1, {'metadata': 'x'}]}}]):
@@ -174,6 +192,23 @@ class MainRoutingTests(unittest.TestCase):
         res, co = self.run_main({'createdAt': 1795300000000, 'title': ''}, 'дневник',
                                 [named, subprocess.CalledProcessError(1, 'bb')])
         self.assertEqual((res['status'], res['section']), ('verified', 'error'))
+
+    def test_memory_worker_cannot_rename_inherited_bb_thread(self):
+        import io, os, sys, rename
+        out = io.StringIO()
+        for directory in (Path.home() / '.codex/memories', Path('/custom-codex/memories/work')):
+            with self.subTest(directory=directory), \
+                 patch.dict(os.environ, {'BB_THREAD_ID': 'thr_parent'}, clear=True), \
+                 patch.object(Path, 'cwd', return_value=directory), \
+                 patch.object(sys, 'argv', ['rename.py', '--task', 'консолидация памяти', '--project', 'прочее']), \
+                 patch('rename.bb_command', side_effect=AssertionError('BB CLI must not be used')), \
+                 patch('sys.stdout', out):
+                if directory == Path('/custom-codex/memories/work'):
+                    os.environ['CODEX_HOME'] = '/custom-codex'
+                rename.main()
+                self.assertEqual(json.loads(out.getvalue())['status'], 'skipped_codex_memory_workspace')
+                out.seek(0)
+                out.truncate()
 
 if __name__ == '__main__':
     unittest.main()

@@ -1,0 +1,29 @@
+{
+  "name": "bb-plugin-voice-ru",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Голосовой ввод bb на русском через локальный Whisper.",
+  "engines": {
+    "bb": ">=0.51",
+    "bbPluginSdk": ">=0.6.79"
+  },
+  "bb": {
+    "name": "Voice RU",
+    "description": "Голосовой ввод на русском: локальный Whisper large-v3-turbo с жёстко заданным русским языком.",
+    "branding": {
+      "icon": "Mic"
+    },
+    "server": "./server.ts"
+  },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.79",
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0"
+  },
+  "scripts": {
+    "test": "cd stt && python3 -m pytest -q -p no:cacheprovider tests",
+    "typecheck": "tsc --noEmit",
+    "build": "bb plugin build"
+  }
+}

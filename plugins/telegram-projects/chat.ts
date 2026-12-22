@@ -18,6 +18,7 @@ import {
   type Telegram,
   TelegramFailure,
   TELEGRAM_FILE_LIMIT,
+  BB_ATTACHMENT_LIMIT,
 } from "./model";
 
 type PendingInteraction = Awaited<
@@ -58,14 +59,30 @@ export const inputSchema = z.object({
     .optional(),
   /** Telegram's media group: the files of one album. */
   group: z.string().max(64).optional(),
+  /** A forwarded message: who wrote it first and when (unix seconds). */
+  forward: z
+    .object({ from: z.string().max(200), date: z.number().nonnegative() })
+    .optional(),
 });
 export type ChatInput = z.infer<typeof inputSchema>;
 export type TelegramFile = NonNullable<ChatInput["files"]>[number];
 type PromptPart = NonNullable<
   Parameters<BbPluginApi["sdk"]["threads"]["send"]>[0]["input"]
 >[number];
+/** Attachments for BB, and the files too big for them that were saved on the server instead. */
+type Attached = PromptPart[] & { saved?: { name: string; size: number; path: string }[] };
 /** How long an album must stay unchanged before it goes as one message. */
 const ALBUM_SETTLE_MS = 1500;
+/** A batch of messages goes to BB once none came for this long… */
+const BATCH_QUIET_MS = 2500;
+/** …but never later than this after its first message… */
+const BATCH_MAX_MS = 20_000;
+/** …and with at most this many Telegram messages. */
+const BATCH_MAX = 50;
+/** A batch's words at most (with room for headers): beyond that the rest goes as the next batch. */
+const BATCH_MAX_CHARS = 60_000;
+/** The batch's acknowledgement changes its count at most this often. */
+const BATCH_EDIT_MS = 1000;
 /** All downloads of one message end by then: while they run, the topic's replies wait. */
 const FILES_DEADLINE_MS = 180_000;
 /** Pauses before the second and third try of a download or an upload that failed in passing. */
@@ -116,12 +133,20 @@ type Inbox = {
   input: ChatInput;
   state: "pending" | "claimed" | "done";
   at: number;
+  /** The batch it went in: the first message's update id. */
+  batch?: number;
 };
+/** The one acknowledgement of a batch: the count it shows and its Telegram message. */
+type BatchNote = { n: number; at: number; msg?: number; closed?: boolean; chatId?: number };
+/** The batch being handled: its acknowledgement is edited once it is sent or refused. */
+type BatchRun = { first: number; count: number; done: boolean; tooBig?: string[] };
 type Outbox = {
   revision?: string;
   topicId: number;
   /** The BB thread this message speaks for: a reply to it goes back to that thread. */
   threadId?: string;
+  /** An extra user's private chat; without it the message goes to the owner. */
+  chatId?: number;
   text: string;
   keys?: Key[][];
   rich?: boolean;
@@ -194,15 +219,31 @@ export class ChatBridge {
     topicId: number;
     messageId: number;
   }>();
+  /** The chat a message came from while it is handled: its answers go back there. */
+  private origin = new AsyncLocalStorage<number>();
   private nextObserve = 0;
   private lanes = new Set<number>();
   private disposed = false;
   private lastError: string | null = null;
   /** Extra tries of downloads and uploads since start: proof that passing failures happen and are covered. */
   private fileRetries = 0;
+  /** Extra tries of a batch's send to BB since start. */
+  private sendRetries = 0;
   private work = new Set<Promise<void>>();
   private observed = false;
   private flushing = false;
+  /** The batch a dispatched message stands for, while it is handled. */
+  private batchRun = new AsyncLocalStorage<BatchRun>();
+  /** Wakes the loop when a waiting batch falls due. */
+  private batchTimer: ReturnType<typeof setTimeout> | undefined;
+  private lastBatch: {
+    at: number;
+    size: number;
+    elements: number;
+    forwards: number;
+    waitMs: number;
+    result: string;
+  } | null = null;
   constructor(
     private d: {
       store: Store;
@@ -210,6 +251,8 @@ export class ChatBridge {
       tg: Telegram;
       /** The paired Telegram user; input from anyone else is refused. */
       owner: () => number | undefined;
+      /** The owner's other accounts: the same conversation, answered in their own chat. */
+      extra?: () => readonly number[];
       /** Optional companion spool; the plugin's own receiver writes to storage directly. */
       spool?: string;
       baseUrl: string;
@@ -222,6 +265,10 @@ export class ChatBridge {
       transcribe?: (v: NonNullable<ChatInput["voice"]>) => Promise<string>;
       /** Downloads a photo or file the owner sent; it throws file_too_large for a file Telegram will not hand over. */
       fetchFile?: (f: TelegramFile, signal: AbortSignal) => Promise<Uint8Array>;
+      /** The biggest file the bot can take (default 20 MB, the cloud Bot API's limit). */
+      fileLimit?: () => number;
+      /** Saves a file too big for BB's attachments on the server and returns its path. */
+      saveFile?: (f: TelegramFile, signal: AbortSignal) => Promise<string>;
       /** The downloads of one message end by then (default three minutes). */
       filesDeadlineMs?: number;
       /** Pauses between tries of a download or an upload (default 2 s, then 5 s). */
@@ -230,10 +277,24 @@ export class ChatBridge {
       single?: () => boolean;
       /** One chat pinned to one BB thread: replies to other chats' cards go there once and never move it. */
       pinned?: () => boolean;
+      /** Batching of messages sent in a row (defaults 2.5 s of quiet, 20 s at most). */
+      batchQuietMs?: number;
+      batchMaxMs?: number;
+      /** Time zone of the forwarded messages' times (default Europe/Moscow). */
+      timeZone?: string;
+      /** One line per batch: its size, wait and outcome; never the words. */
+      log?: (line: string) => void;
     },
   ) {}
   private get s() {
     return this.d.store;
+  }
+  private get fileLimit() {
+    return this.d.fileLimit?.() ?? TELEGRAM_FILE_LIMIT;
+  }
+  /** «20» or «2000»: the limit as the bot's texts name it. */
+  private limitWords(text: string) {
+    return text.replace(/\b20 (МБ|MB)/, Math.round(this.fileLimit / 1048576) + " $1");
   }
   private get pinned() {
     return Boolean(this.d.single?.() && this.d.pinned?.());
@@ -366,8 +427,18 @@ export class ChatBridge {
       editId = context.messageId;
     const key = "chat:out:" + id;
     if (this.s.get(key)) return;
+    // The status card stays with the owner (it is edited in place); answers and questions go to whoever spoke last.
+    const chatId = /^progress:/.test(id)
+      ? undefined
+      : this.extraChat(
+          this.origin.getStore() ??
+            (/^(event|end|question):/.test(id)
+              ? this.s.get<number>("chat:reply-chat:" + topicId)
+              : undefined),
+        );
     this.s.put(key, {
       topicId,
+      ...(chatId ? { chatId } : {}),
       text,
       keys,
       rich,
@@ -381,6 +452,25 @@ export class ChatBridge {
       at: Date.now(),
     } satisfies Outbox);
     this.d.wake?.();
+  }
+  /** The chat if it is an extra user's, else undefined (the owner's chat is the default). */
+  private extraChat(chatId: number | undefined) {
+    return chatId !== undefined &&
+      chatId !== this.d.owner() &&
+      this.d.single?.() &&
+      this.d.extra?.().includes(chatId)
+      ? chatId
+      : undefined;
+  }
+  /** An extra chat's message as a negative id: never equal to a message id of the owner's chat. */
+  private alias(chatId: number, messageId: number) {
+    const key = "chat:alias:" + chatId + ":" + messageId;
+    const old = this.s.get<{ ref: number }>(key);
+    if (old) return old.ref;
+    const ref = (this.s.get<number>("chat:alias-next") ?? -1);
+    this.s.put("chat:alias-next", ref - 1);
+    this.s.put(key, { ref, at: Date.now() });
+    return ref;
   }
   private link(threadId: string): Key {
     return {
@@ -401,7 +491,11 @@ export class ChatBridge {
   accept(raw: unknown) {
     const input = inputSchema.parse(raw);
     const owner = this.d.owner();
-    if (!owner || input.ownerId !== owner || input.chatId !== owner)
+    if (
+      !owner ||
+      input.ownerId !== owner ||
+      (input.chatId !== owner && !this.extraChat(input.chatId))
+    )
       throw Error("foreign_identity");
     const k = "chat:in:" + input.updateId;
     if (!this.s.get(k))
@@ -442,9 +536,23 @@ export class ChatBridge {
   }
   recover() {
     const albums = new Set<string>();
+    const batches = new Set<number>();
     for (const { key, value: r } of this.s.list<Inbox>("chat:in:"))
       if (r.state === "claimed") {
-        // An album was one message: one notice for it.
+        // An album or a batch was one message: one notice for it.
+        if (r.batch !== undefined) {
+          if (batches.has(r.batch)) {
+            this.s.put(key, { ...r, input: redact(r.input), state: "done" });
+            continue;
+          }
+          batches.add(r.batch);
+          // Its acknowledgement no longer promises a send: it points to the notice below.
+          const note = this.s.get<BatchNote>("chat:batch:" + r.batch);
+          if (note && !note.closed) {
+            this.s.put("chat:batch:" + r.batch, { ...note, closed: true, at: Date.now() });
+            this.note(r.input.topicId, r.input.chatId, r.batch, this.batchText("cut", note.n), undefined, "end");
+          }
+        }
         if (!r.input.group || !albums.has(r.input.group))
           this.enqueue(
             r.input.topicId,
@@ -468,75 +576,94 @@ export class ChatBridge {
     const inbox = this.s
       .list<Inbox>("chat:in:")
       .sort((a, b) => a.value.input.updateId - b.value.input.updateId);
-    // A topic whose album is still arriving waits whole, so later messages never overtake it.
-    const settling = new Set<number>();
-    for (const { key, value: r } of inbox) {
-      if (
-        r.state !== "pending" ||
-        settling.has(r.input.topicId) ||
-        this.lanes.has(r.input.topicId) ||
-        this.lanes.size >= 4
-      )
-        continue;
-      // Telegram sends an album as one update per file; BB gets it as one message once no file came for a moment.
-      const album = r.input.group
-        ? inbox.filter(
-            (x) =>
-              x.value.state === "pending" &&
-              x.value.input.group === r.input.group &&
-              x.value.input.topicId === r.input.topicId,
+    // Each topic's waiting messages, in order: only the oldest ones can go next.
+    const topics = new Map<number, { key: string; value: Inbox }[]>();
+    for (const x of inbox)
+      if (x.value.state === "pending") {
+        const list = topics.get(x.value.input.topicId);
+        if (list) list.push(x);
+        else topics.set(x.value.input.topicId, [x]);
+      }
+    const now = Date.now();
+    const quiet = this.d.batchQuietMs ?? BATCH_QUIET_MS;
+    const longest = this.d.batchMaxMs ?? BATCH_MAX_MS;
+    let due = Infinity;
+    for (const [topicId, items] of topics) {
+      const head = items[0];
+      if (this.batchable(head.value)) {
+        // Messages sent in a row (forwards, words, files, voice notes) gather into one batch: it goes once
+        // none came for a moment, after 20 s at most, at 50 messages, or at once when a command comes after it.
+        let run: typeof items = [];
+        let chars = 0;
+        let full = false;
+        for (const x of items) {
+          if (
+            !this.batchable(x.value) ||
+            x.value.input.chatId !== head.value.input.chatId
           )
-        : [{ key, value: r }];
-      if (
-        r.input.group &&
-        Date.now() - Math.max(...album.map((x) => x.value.at)) < ALBUM_SETTLE_MS
-      ) {
-        settling.add(r.input.topicId);
+            break;
+          // A batch BB could refuse for its size is cut: the rest goes as the next one.
+          chars += (x.value.input.text?.length ?? 0) + 300;
+          if (run.length && chars > BATCH_MAX_CHARS && x.value.input.group !== run.at(-1)!.value.input.group) {
+            full = true;
+            break;
+          }
+          run.push(x);
+        }
+        const behind = !full && run.length < items.length;
+        if (run.length >= BATCH_MAX) {
+          let cut = BATCH_MAX;
+          // An album is never split between two batches.
+          while (
+            cut < run.length &&
+            run[cut].value.input.group &&
+            run[cut].value.input.group === run[cut - 1].value.input.group
+          )
+            cut++;
+          run = run.slice(0, cut);
+          full = true;
+        }
+        const first = Math.min(...run.map((x) => x.value.at));
+        const last = Math.max(...run.map((x) => x.value.at));
+        const edit = this.announce(topicId, run);
+        if (edit) due = Math.min(due, edit);
+        if (!behind && !full && now - last < quiet && now - first < longest) {
+          due = Math.min(due, last + quiet, first + longest);
+          continue;
+        }
+        // An album still arriving at the end of the batch is never split: it settles first.
+        const tail = run.at(-1)!.value.input.group;
+        const tailAt = Math.max(
+          ...run.filter((x) => tail && x.value.input.group === tail).map((x) => x.value.at),
+        );
+        if (tail && now - tailAt < ALBUM_SETTLE_MS) {
+          due = Math.min(due, tailAt + ALBUM_SETTLE_MS);
+          continue;
+        }
+        if (this.lanes.has(topicId) || this.lanes.size >= 4) continue;
+        this.dispatch(run, first);
         continue;
       }
-      this.lanes.add(r.input.topicId);
-      for (const x of album) {
-        x.value.state = "claimed";
-        this.s.put(x.key, x.value);
+      if (this.lanes.has(topicId) || this.lanes.size >= 4) continue;
+      // Telegram sends an album as one update per file; BB gets it as one message once no file came for a moment.
+      const album = head.value.input.group
+        ? items.filter((x) => x.value.input.group === head.value.input.group)
+        : [head];
+      if (
+        head.value.input.group &&
+        now - Math.max(...album.map((x) => x.value.at)) < ALBUM_SETTLE_MS
+      ) {
+        due = Math.min(due, Math.max(...album.map((x) => x.value.at)) + ALBUM_SETTLE_MS);
+        continue;
       }
-      const input: ChatInput =
-        album.length > 1
-          ? {
-              ...r.input,
-              text:
-                album
-                  .map((x) => x.value.input.text?.trim())
-                  .filter(Boolean)
-                  .join("\n\n") || undefined,
-              files: album.flatMap((x) => x.value.input.files ?? []),
-              replyTo: album.find((x) => x.value.input.replyTo)?.value.input.replyTo,
-            }
-          : r.input;
-      const p = this.handle(input)
-        .catch((e) => {
-          this.lastError = e instanceof Error ? e.name : "operation_failed";
-          this.enqueue(
-            r.input.topicId,
-            this.tr(
-              "⚠️ Не удалось подтвердить действие. Проверь /status и /chats перед повтором; подробности доступны в BB.",
-            ),
-            undefined,
-            "error:" + r.input.updateId,
-          );
-        })
-        .finally(() => {
-          for (const x of album)
-            this.s.put(x.key, {
-              input: redact(x.value.input),
-              state: "done",
-              at: Date.now(),
-            });
-          this.lanes.delete(r.input.topicId);
-          this.work.delete(p);
-          this.d.wake?.();
-        });
-      this.work.add(p);
+      this.dispatch(album);
     }
+    clearTimeout(this.batchTimer);
+    this.batchTimer =
+      due < Infinity
+        ? setTimeout(() => this.d.wake?.(), Math.max(0, due - Date.now()) + 50)
+        : undefined;
+    this.batchTimer?.unref?.();
     if (!this.observed && Date.now() >= this.nextObserve) {
       this.nextObserve = Date.now() + 2000;
       this.observed = true;
@@ -570,7 +697,12 @@ export class ChatBridge {
           (key.startsWith("chat:out:") && (value as Outbox).sentId)) &&
           value.at &&
           value.at < Date.now() - 7 * 86400_000) ||
-        ((key.startsWith("chat:msgthread:") || key.startsWith("chat:touched:")) &&
+        (key.startsWith("chat:batch:") &&
+          value.at &&
+          value.at < Date.now() - 7 * 86400_000) ||
+        ((key.startsWith("chat:msgthread:") ||
+          key.startsWith("chat:touched:") ||
+          key.startsWith("chat:alias:")) &&
           value.at &&
           value.at < Date.now() - 30 * 86400_000)
       )
@@ -582,8 +714,338 @@ export class ChatBridge {
       )
         this.s.del(key);
   }
+  /**
+   * Whether a message may wait in a batch: words, forwards, files and voice notes do; a button, a command,
+   * an answer to a question card and a reply that leads to another chat go at once.
+   */
+  private batchable(r: Inbox) {
+    const i = r.input;
+    if (i.callback) return false;
+    if (!i.forward && !i.files?.length && !i.voice && (i.text?.trim() ?? "").startsWith("/"))
+      return false;
+    if (i.replyTo === undefined) return true;
+    // An extra user's reply is mapped through aliases when handled: it is never batched.
+    if (i.chatId !== this.d.owner()) return false;
+    if (this.s.get("chat:question:" + i.topicId + ":" + i.replyTo)) return false;
+    const to = this.d.single?.()
+      ? this.s.get<{ threadId: string }>("chat:msgthread:" + i.replyTo)
+      : undefined;
+    return !to || to.threadId === this.binding(i.topicId)?.threadId;
+  }
+  /** The parts of a batch: an album is one part, every other message is its own. */
+  private parts(run: { key: string; value: Inbox }[]) {
+    const parts: Inbox[][] = [];
+    for (const x of run) {
+      const prev = parts.at(-1);
+      if (prev && x.value.input.group && prev[0].input.group === x.value.input.group)
+        prev.push(x.value);
+      else parts.push([x.value]);
+    }
+    return parts;
+  }
+  /** «7 сообщений» / «7 messages». */
+  private messages(n: number) {
+    if (this.d.language?.() === "en") return n + (n === 1 ? " message" : " messages");
+    const d = n % 10;
+    const h = n % 100;
+    return (
+      n +
+      (d === 1 && h !== 11
+        ? " сообщение"
+        : d >= 2 && d <= 4 && (h < 12 || h > 14)
+          ? " сообщения"
+          : " сообщений")
+    );
+  }
+  private batchText(kind: "wait" | "sent" | "failed" | "answered" | "cut", n: number) {
+    const en = this.d.language?.() === "en";
+    if (kind === "answered")
+      return n === 1
+        ? en
+          ? "📨 Received — the bot's answer is below."
+          : "📨 Принято — ответ бота ниже."
+        : en
+          ? "📨 Received " + this.messages(n) + " — the bot's answer is below."
+          : "📨 Принято " + this.messages(n) + " — ответ бота ниже.";
+    if (kind === "cut")
+      return en
+        ? "⚠️ BB restarted while sending these messages — check the chat before sending them again."
+        : "⚠️ BB перезапустился во время отправки этих сообщений — проверь чат перед повтором.";
+    if (kind === "wait")
+      return n === 1
+        ? en
+          ? "📨 Received…"
+          : "📨 Принято…"
+        : en
+          ? "📨 Received " + this.messages(n) + " — will send them as one."
+          : "📨 Принято " + this.messages(n) + " — отправлю одним пакетом.";
+    if (kind === "sent")
+      return n === 1
+        ? this.tr("📨 Сообщение принято BB. Ответ придёт сюда.\n/stop — остановить, /menu — текущий чат.")
+        : en
+          ? "📨 " + this.messages(n) + " reached BB as one message. The answer comes here."
+          : "📨 " +
+            this.messages(n) +
+            (n % 10 === 1 && n % 100 !== 11 ? " принято" : " приняты") +
+            " BB одним сообщением. Ответ придёт сюда.";
+    return n === 1
+      ? en
+        ? "📨 The message was not sent — see below."
+        : "📨 Сообщение не отправлено — причина ниже."
+      : en
+        ? "📨 " + this.messages(n) + " were not sent — see below."
+        : "📨 " +
+          this.messages(n) +
+          (n % 10 === 1 && n % 100 !== 11 ? " не отправлено" : " не отправлены") +
+          " — причина ниже.";
+  }
+  /**
+   * One acknowledgement per batch: the first message gets it at once, later ones edit its count.
+   * An edit not yet sent gives way to a newer one, so Telegram sees one message and few edits.
+   */
+  private note(topicId: number, chatId: number, first: number, text: string, keys?: Key[][], step = "") {
+    const id = "batch:" + first + ":" + (step || fresh());
+    // A chat taken off the list since its first acknowledgement hears nothing more, as its message is dropped.
+    if (chatId !== this.d.owner() && !this.extraChat(chatId)) return;
+    for (const { key, value } of this.s.list<Outbox>("chat:out:batch:" + first + ":"))
+      if (!value.sentId) this.s.put(key, { ...value, sentId: -1, text: "", keys: undefined });
+    this.origin.run(chatId, () => this.enqueue(topicId, text, keys, id));
+  }
+  /** The batch acknowledgement's message, only in the chat it was sent to: ids belong to their chat. */
+  private batchMsg(batch: string, chatId: number | undefined) {
+    const note = this.s.get<BatchNote>("chat:batch:" + batch);
+    const owner = this.d.owner();
+    const noteChat = note?.chatId === undefined || note.chatId === owner ? undefined : note.chatId;
+    return noteChat === chatId ? note?.msg : undefined;
+  }
+  /** Shows the batch's count; returns when the count may change next, if an edit had to wait. */
+  private announce(topicId: number, run: { key: string; value: Inbox }[]) {
+    const head = run[0].value.input;
+    const key = "chat:batch:" + head.updateId;
+    const n = this.parts(run).length;
+    const old = this.s.get<BatchNote>(key);
+    if (old && (old.n === n || old.closed)) return;
+    // Telegram limits edits: the count changes at most once a second, the receipt is never held.
+    if (old && Date.now() - old.at < BATCH_EDIT_MS) return old.at + BATCH_EDIT_MS;
+    this.s.put(key, { ...old, n, at: Date.now(), chatId: head.chatId } satisfies BatchNote);
+    this.note(topicId, head.chatId, head.updateId, this.batchText("wait", n), undefined, "n" + n);
+  }
+  /** Sends one message, an album, or a batch, as one message to BB. */
+  private dispatch(run: { key: string; value: Inbox }[], batchedSince?: number) {
+    const head = run[0].value;
+    const topicId = head.input.topicId;
+    this.lanes.add(topicId);
+    const batch = batchedSince !== undefined ? head.input.updateId : undefined;
+    for (const x of run) {
+      x.value.state = "claimed";
+      if (batch !== undefined) x.value.batch = batch;
+      this.s.put(x.key, x.value);
+    }
+    const parts = this.parts(run);
+    const ctx: BatchRun | undefined =
+      batch !== undefined ? { first: batch, count: parts.length, done: false } : undefined;
+    const started = Date.now();
+    const work = async () => {
+      // A lone message without a forward goes as before; a batch or a forward is put together first.
+      const input =
+        batch !== undefined && (parts.length > 1 || head.input.forward)
+          ? await this.compose(parts, ctx)
+          : parts.length === 1 && run.length > 1
+            ? this.album(parts[0])
+            : head.input;
+      return ctx ? this.batchRun.run(ctx, () => this.handle(input)) : this.handle(input);
+    };
+    let result = "sent";
+    const p = work()
+      .catch((e) => {
+        this.lastError = e instanceof Error ? e.name : "operation_failed";
+        result = "error:" + this.lastError;
+        this.origin.run(head.input.chatId, () =>
+          this.enqueue(
+            topicId,
+            this.tr(
+              "⚠️ Не удалось подтвердить действие. Проверь /status и /chats перед повтором; подробности доступны в BB.",
+            ),
+            undefined,
+            "error:" + head.input.updateId,
+          ),
+        );
+      })
+      .finally(() => {
+        if (ctx) {
+          if (!ctx.done) {
+            // Not sent to the agent: a failure says so; a draft, a menu or a refusal answers below it.
+            const failed = result !== "sent";
+            if (!failed) result = "answered";
+            this.note(topicId, head.input.chatId, ctx.first, this.batchText(failed ? "failed" : "answered", ctx.count), undefined, "end");
+          }
+          const k = "chat:batch:" + ctx.first;
+          const kept = this.s.get<BatchNote>(k);
+          this.s.put(k, { n: ctx.count, ...kept, at: Date.now(), closed: true } satisfies BatchNote);
+          this.lastBatch = {
+            at: Date.now(),
+            size: run.length,
+            elements: parts.length,
+            forwards: parts.filter((x) => x[0].input.forward).length,
+            waitMs: started - (batchedSince ?? started),
+            result,
+          };
+          this.d.log?.(
+            "Telegram Projects: batch of " +
+              run.length +
+              " messages (" +
+              parts.length +
+              " parts, " +
+              this.lastBatch.forwards +
+              " forwards) after " +
+              this.lastBatch.waitMs +
+              " ms, took " +
+              (Date.now() - started) +
+              " ms: " +
+              result,
+          );
+        }
+        for (const x of run)
+          this.s.put(x.key, {
+            input: redact(x.value.input),
+            state: "done",
+            at: Date.now(),
+          });
+        this.lanes.delete(topicId);
+        this.work.delete(p);
+        this.d.wake?.();
+      });
+    this.work.add(p);
+  }
+  /** An album's files and words as one message. */
+  private album(items: Inbox[]): ChatInput {
+    return {
+      ...items[0].input,
+      text:
+        items
+          .map((x) => x.input.text?.trim())
+          .filter(Boolean)
+          .join("\n\n") || undefined,
+      files: items.flatMap((x) => x.input.files ?? []),
+      replyTo: items.find((x) => x.input.replyTo)?.input.replyTo,
+    };
+  }
+  /** «↪ от Анны, 07.12 14:03». */
+  private forwardHead(f: NonNullable<ChatInput["forward"]>) {
+    let when = "";
+    if (f.date) {
+      const parts = Object.fromEntries(
+        new Intl.DateTimeFormat("ru-RU", {
+          timeZone: this.d.timeZone ?? "Europe/Moscow",
+          day: "2-digit",
+          month: "2-digit",
+          year: "numeric",
+          hour: "2-digit",
+          minute: "2-digit",
+        })
+          .formatToParts(new Date(f.date * 1000))
+          .map((x) => [x.type, x.value]),
+      );
+      const thisYear =
+        new Intl.DateTimeFormat("ru-RU", { timeZone: this.d.timeZone ?? "Europe/Moscow", year: "numeric" }).format(
+          new Date(),
+        ) === parts.year;
+      when =
+        ", " +
+        parts.day +
+        "." +
+        parts.month +
+        (thisYear ? "" : "." + parts.year) +
+        " " +
+        parts.hour +
+        ":" +
+        parts.minute;
+    }
+    return (this.d.language?.() === "en" ? "↪ from " : "↪ от ") + f.from + when;
+  }
+  /**
+   * A batch as one message, in order: a forward under a line with its author and time, the owner's own
+   * words as they are, a voice note as its words; above them a line on what was forwarded. Files go with it.
+   */
+  /** «Файл X не принят: больше 20 МБ — пришли ссылкой». */
+  private tooBigLine(name: string) {
+    return this.limitWords(
+      this.d.language?.() === "en"
+        ? "⚠️ File «" + name + "» not taken: over 20 MB — send a link."
+        : "⚠️ Файл «" + name + "» не принят: больше 20 МБ — пришли ссылкой.",
+    );
+  }
+  private async compose(parts: Inbox[][], ctx?: BatchRun): Promise<ChatInput> {
+    const en = this.d.language?.() === "en";
+    const pieces: string[] = [];
+    const files: TelegramFile[] = [];
+    const from: string[] = [];
+    let forwards = 0;
+    for (const items of parts) {
+      const input = items.length > 1 ? this.album(items) : items[0].input;
+      let text = input.text?.trim() ?? "";
+      if (input.voice) {
+        try {
+          if (!this.d.transcribe) throw Error("transcription_unavailable");
+          text = (await this.d.transcribe(input.voice)).trim();
+        } catch {
+          this.lastError = "batch_voice_failed";
+          text = en ? "🎙 (a voice note that could not be transcribed)" : "🎙 (голосовое, не удалось распознать)";
+        }
+      }
+      if (input.files?.length) {
+        // A file Telegram will not hand over (over 20 MB) leaves the batch alone: the rest still goes,
+        // and its place in the text says what to do.
+        const big = input.files.filter((f) => f.size > this.fileLimit);
+        const kept = input.files.filter((f) => f.size <= this.fileLimit);
+        files.push(...kept);
+        if (!text && kept.length) text = "📎 " + kept.map((f) => f.name).join(", ");
+        if (big.length) {
+          if (ctx) (ctx.tooBig ??= []).push(...big.map((f) => f.name));
+          text = [text, ...big.map((f) => this.tooBigLine(f.name))].filter(Boolean).join("\n");
+        }
+      }
+      if (!text) text = en ? "(no text)" : "(без текста)";
+      if (input.forward) {
+        forwards++;
+        if (!from.includes(input.forward.from)) from.push(input.forward.from);
+        // Quoted, so a forwarded paragraph never passes for the owner's own words.
+        pieces.push(
+          this.forwardHead(input.forward) +
+            "\n" +
+            text
+              .split("\n")
+              .map((line) => "> " + line)
+              .join("\n"),
+        );
+      } else pieces.push(text);
+    }
+    if (forwards) {
+      const names =
+        from.length > 3
+          ? from.slice(0, 3).join(", ") + (en ? " and " : " и ещё ") + (from.length - 3)
+          : from.join(", ");
+      pieces.unshift(
+        en
+          ? "Forwarded " + this.messages(forwards) + " from a conversation with " + names
+          : "Переслано " + this.messages(forwards) + " из переписки с " + names,
+      );
+    }
+    const head = parts[0][0].input;
+    return {
+      ...head,
+      text: pieces.join("\n\n"),
+      files: files.length ? files : undefined,
+      voice: undefined,
+      replyTo: undefined,
+      group: undefined,
+      forward: undefined,
+    };
+  }
   async dispose() {
     this.disposed = true;
+    // Waiting batches stay in storage as pending messages: the next start sends them.
+    clearTimeout(this.batchTimer);
     await Promise.allSettled([...this.work]);
   }
   async projects(topicId: number) {
@@ -1301,6 +1763,21 @@ export class ChatBridge {
     );
   }
   async handle(input: ChatInput) {
+    if (input.chatId !== this.d.owner()) {
+      // Taken off the list (or out of one-chat) while queued: dropped, never run in the owner's name.
+      if (!this.extraChat(input.chatId)) return;
+      input = {
+        ...input,
+        replyTo: input.replyTo
+          ? this.s.get<{ ref: number }>("chat:alias:" + input.chatId + ":" + input.replyTo)?.ref
+          : undefined,
+      };
+    }
+    // The agent's answers go to whoever spoke last: the owner or an extra user.
+    this.s.put("chat:reply-chat:" + input.topicId, input.chatId);
+    return this.origin.run(input.chatId, () => this.handleOne(input));
+  }
+  private async handleOne(input: ChatInput) {
     const a = input.callback?.startsWith("bb:")
       ? this.s.get<Action>("chat:button:" + input.callback.slice(3))
       : undefined;
@@ -1395,7 +1872,8 @@ export class ChatBridge {
     let text = input.text?.trim() ?? "";
     let files = input.files ?? [];
     // A file's caption is words for the agent, never a bot command.
-    const words = files.length ? "" : text;
+    // A batch is words for the agent too: a transcript or a forward that starts with «/» is no command.
+    const words = files.length || this.batchRun.getStore() ? "" : text;
     const [raw, ...args] = words.split(/\s+/);
     const cmd = raw?.split("@")[0].toLowerCase();
     if (["/start", "/help", "/menu", "/status"].includes(cmd)) {
@@ -1596,7 +2074,7 @@ export class ChatBridge {
         return;
       }
       // All or nothing: a message never reaches the agent without a file it speaks about.
-      const big = files.filter((f) => f.size > TELEGRAM_FILE_LIMIT);
+      const big = files.filter((f) => f.size > this.fileLimit);
       if (big.length) {
         this.tooBig(input.topicId, big);
         return;
@@ -1639,12 +2117,27 @@ export class ChatBridge {
       await this.validThread(target, once.threadId);
       const attached = await this.attachments(input.topicId, once.projectId, files);
       if (!attached) return;
+      text += this.savedNote(attached);
       await this.d.sdk.threads.send({
         threadId: once.threadId,
         mode: "auto",
         input: [{ type: "text", text, mentions: [] }, ...attached],
       });
       this.s.put("chat:touched:" + once.threadId, { at: Date.now() });
+      const batch = this.batchRun.getStore();
+      if (batch) {
+        batch.done = true;
+        this.note(
+          input.topicId,
+          input.chatId,
+          batch.first,
+          this.batchText("sent", batch.count) +
+            (batch.tooBig ?? []).map((name) => "\n" + this.tooBigLine(name)).join(""),
+          [[this.link(once.threadId)]],
+          "end",
+        );
+        return;
+      }
       this.enqueue(
         input.topicId,
         this.tr(
@@ -1686,11 +2179,30 @@ export class ChatBridge {
       await this.validThread(b, b.threadId);
       const attached = await this.attachments(input.topicId, b.projectId, files);
       if (!attached) return;
-      await this.d.sdk.threads.send({
-        threadId: b.threadId,
-        mode: "auto",
-        input: [{ type: "text", text, mentions: [] }, ...attached],
-      });
+      text += this.savedNote(attached);
+      const send = () =>
+        this.d.sdk.threads.send({
+          threadId: b!.threadId!,
+          mode: "auto",
+          input: [{ type: "text", text, mentions: [] }, ...attached],
+        });
+      // A batch is many messages at once: a BB server busy for a moment does not lose them. A refusal
+      // and BB's own request timeout (the message most likely arrived) are final.
+      if (this.batchRun.getStore())
+        await this.again(
+          AbortSignal.any([this.d.signal, AbortSignal.timeout(60_000)]),
+          (e) => {
+            // Only a sure «not received»: a reset or a 502/504 may come after BB took it, and a second
+            // copy of fifteen forwards is worse than one notice.
+            const status = (e as { status?: unknown } | null)?.status;
+            if (status === 503 || status === 429) return true;
+            const code = (e as { code?: unknown; cause?: { code?: unknown } } | null);
+            return [code?.code, code?.cause?.code].some((c) => c === "ECONNREFUSED");
+          },
+          send,
+          () => this.sendRetries++,
+        );
+      else await send();
       this.s.put("chat:touched:" + b.threadId, { at: Date.now() });
     } else {
       // A pinned chat goes straight on: the message starts the new chat without a menu.
@@ -1718,6 +2230,7 @@ export class ChatBridge {
       // Files go up before a profile is selected: a failed download leaves no selection behind.
       const attached = await this.attachments(input.topicId, b.projectId, files);
       if (!attached) return;
+      text += this.savedNote(attached);
       let prompt = text;
       if (b.profileId) {
         const target = await this.profileTarget(b);
@@ -1755,6 +2268,21 @@ export class ChatBridge {
       this.s.put("chat:thread-project:" + t.id, b.projectId);
       this.s.put("chat:touched:" + t.id, { at: Date.now() });
     }
+    const batch = this.batchRun.getStore();
+    if (batch) {
+      // The batch's own acknowledgement becomes the receipt: no new message.
+      batch.done = true;
+      this.note(
+        input.topicId,
+        input.chatId,
+        batch.first,
+        this.batchText("sent", batch.count) +
+          (batch.tooBig ?? []).map((name) => "\n" + this.tooBigLine(name)).join(""),
+        [[this.link(b.threadId!)]],
+        "end",
+      );
+      return;
+    }
     this.enqueue(
       input.topicId,
       this.tr(
@@ -1768,17 +2296,73 @@ export class ChatBridge {
    * Each file goes up to the project's BB attachments, as the composer's own do, one at a time;
    * BB hands it to the agent on disk. A file Telegram does not hand over cancels the message.
    */
+  /** Words for the agent about files saved on the server instead of attached: their paths. */
+  private savedNote(attached: Attached) {
+    return (attached.saved ?? [])
+      .map(
+        (x) =>
+          "\n\n" +
+          this.tr("📎 Файл больше лимита вложений BB (35 МБ) — сохранён на сервере: ") +
+          x.path +
+          " (" +
+          megabytes(x.size) +
+          " " +
+          this.tr("МБ") +
+          ")",
+      )
+      .join("");
+  }
   private async attachments(
     topicId: number,
     projectId: string,
     files: TelegramFile[],
-  ): Promise<PromptPart[] | undefined> {
-    const parts: PromptPart[] = [];
+  ): Promise<Attached | undefined> {
+    const parts: Attached = [];
     const deadline = AbortSignal.any([
       this.d.signal,
       AbortSignal.timeout(this.d.filesDeadlineMs ?? FILES_DEADLINE_MS),
     ]);
     for (const f of files) {
+      // Over BB's attachment limit: the file is kept on the server and the agent gets its path.
+      if (f.size > BB_ATTACHMENT_LIMIT && this.d.saveFile) {
+        const saveFile = this.d.saveFile;
+        // A big download takes minutes: the owner hears it started.
+        if (f.size > 200 * 1048576)
+          this.enqueue(
+            topicId,
+            this.tr("⏬ Скачиваю большой файл «") + f.name + "» (" + megabytes(f.size) + " " + this.tr("МБ") + this.tr(") — это может занять несколько минут."),
+          );
+        try {
+          const path = await this.again(
+            deadline,
+            (e) => e instanceof Error && e.message === "file_download_failed",
+            () => saveFile(f, deadline),
+          );
+          (parts.saved ??= []).push({ name: f.name, size: f.size, path });
+          continue;
+        } catch (e) {
+          const timedOut = deadline.aborted && !this.d.signal.aborted;
+          this.lastError = timedOut
+            ? "file_download_timeout"
+            : e instanceof Error && /^file_[a-z_]+$/.test(e.message)
+              ? e.message
+              : "file_save_failed";
+          if (this.lastError === "file_too_large") this.tooBig(topicId, [f]);
+          else if (timedOut)
+            this.enqueue(
+              topicId,
+              this.tr("⚠️ Файл «") + f.name + this.tr("» не успел скачаться — сообщение не отправлено. Пришли его ещё раз или ссылкой."),
+            );
+          else
+            this.enqueue(
+              topicId,
+              this.tr("⚠️ Не удалось скачать файл из Telegram: ") +
+                f.name +
+                this.tr("\nСообщение не отправлено — пришли его ещё раз."),
+            );
+          return;
+        }
+      }
       const fetchFile = this.d.fetchFile;
       if (!fetchFile) throw Error("files_unavailable");
       let bytes: Uint8Array;
@@ -1862,6 +2446,7 @@ export class ChatBridge {
     deadline: AbortSignal,
     passing: (e: unknown) => boolean,
     act: () => Promise<T>,
+    counted: () => void = () => this.fileRetries++,
   ): Promise<T> {
     const waits = this.d.retryMs ?? RETRY_MS;
     for (let attempt = 0; ; attempt++) {
@@ -1880,16 +2465,18 @@ export class ChatBridge {
         });
         // The deadline that cut the pause short also ends the tries.
         if (deadline.aborted) throw e;
-        this.fileRetries++;
+        counted();
       }
     }
   }
   private tooBig(topicId: number, files: TelegramFile[]) {
     this.enqueue(
       topicId,
-      (files.length > 1
-        ? this.tr("📎 Telegram отдаёт боту файлы только до 20 МБ, а эти больше:")
-        : this.tr("📎 Telegram отдаёт боту файлы только до 20 МБ, а этот больше:")) +
+      this.limitWords(
+        files.length > 1
+          ? this.tr("📎 Telegram отдаёт боту файлы только до 20 МБ, а эти больше:")
+          : this.tr("📎 Telegram отдаёт боту файлы только до 20 МБ, а этот больше:"),
+      ) +
         files
           .map(
             (f) =>
@@ -2371,10 +2958,56 @@ export class ChatBridge {
       revision: b.revision,
     });
   }
+  /**
+   * Conversation Fallback (claude-codex-fallback) moves a chat to a new thread when a
+   * provider runs out of limits, and back once they reset. Follow it: the old thread
+   * stops answering, so without this its replies never reach Telegram.
+   */
+  private async followContinuation(b: Binding): Promise<Binding> {
+    if (!b.threadId) return b;
+    const chat = await this.d.sdk.plugins
+      .callRpc({
+        pluginId: "claude-codex-fallback",
+        method: "get",
+        input: { threadId: b.threadId },
+        outputSchema: z.unknown(),
+      })
+      .catch(() => null);
+    const active = z
+      .object({ activeThreadId: z.string().min(1) })
+      .safeParse(chat).data?.activeThreadId;
+    if (!active || active === b.threadId) return b;
+    const current = this.binding(b.topicId);
+    if (current?.revision !== b.revision || current.threadId !== b.threadId)
+      return b;
+    const t = await this.d.sdk.threads
+      .get({ threadId: active, signal: this.d.signal })
+      .catch(() => null);
+    if (!t || t.deletedAt || t.archivedAt) return b;
+    this.keepAnswers(b.revision);
+    const next: Binding = {
+      ...b,
+      ...(this.pinned ? this.retire(b) : {}),
+      providerId: t.providerId,
+      model: undefined,
+      threadId: active,
+      revision: fresh(),
+      cursor: 0,
+      status: undefined,
+      progressId: undefined,
+    };
+    this.save(next);
+    this.d.log?.(
+      JSON.stringify({ event: "chat.follow-continuation", from: b.threadId, to: active }),
+    );
+    return next;
+  }
   async observe() {
-    for (const b of this.bindings()) {
-      if (!b.threadId || this.lanes.has(b.topicId)) continue;
+    for (const found of this.bindings()) {
+      if (!found.threadId || this.lanes.has(found.topicId)) continue;
+      let b = found as Binding & { threadId: string };
       try {
+        b = (await this.followContinuation(found)) as Binding & { threadId: string };
         const t = await this.validThread(b, b.threadId);
         const events = await this.d.sdk.threads.events.list({
           threadId: b.threadId,
@@ -2479,6 +3112,9 @@ export class ChatBridge {
         if (t.status === "active" && Date.now() - (b.typedAt ?? 0) > 4500) {
           b.typedAt = Date.now();
           void this.d.tg("sendChatAction", { message_thread_id: b.topicId || undefined, action: "typing" }).catch(() => {});
+          const extra = this.extraChat(this.s.get<number>("chat:reply-chat:" + b.topicId));
+          if (extra)
+            void this.d.tg("sendChatAction", { strangerChatId: extra, action: "typing" }).catch(() => {});
         }
         const status = pending.some((i) => i.status === "pending")
           ? this.tr("нужен ответ")
@@ -2551,6 +3187,8 @@ export class ChatBridge {
             continue;
           }
           const payload = {
+            // An extra user's chat; the adapter sends everything else to the owner.
+            ...(o.chatId ? { strangerChatId: o.chatId } : {}),
             message_thread_id: o.topicId || undefined,
             disable_notification: !key.startsWith("chat:out:question:"),
             link_preview_options: { is_disabled: true },
@@ -2558,13 +3196,17 @@ export class ChatBridge {
               ? { reply_markup: { inline_keyboard: o.keys } }
               : {}),
           };
+          // A batch's acknowledgement is one message: every later word on it edits the first.
+          const batch = /^chat:out:batch:(\d+):/.exec(key)?.[1];
           const editId =
             o.editId ??
             (key.startsWith("chat:out:progress:") && o.revision
               ? this.s.get<number>(
                   "chat:progress:" + o.topicId + ":" + o.revision,
                 )
-              : undefined);
+              : batch
+                ? this.batchMsg(batch, o.chatId)
+                : undefined);
           let result: any;
           let edited = Boolean(editId);
           // Agent Markdown without Rich Messages: Telegram HTML; a part Telegram cannot parse goes as plain text.
@@ -2604,21 +3246,31 @@ export class ChatBridge {
           }
           last = edited ? editId! : result.message_id;
           this.s.put(partKey, last);
+          // Message ids are per chat: an extra chat's message is remembered under its alias.
           if (o.threadId && this.d.single?.()) {
             const project = this.s.get<string>(
               "chat:thread-project:" + o.threadId,
             );
-            if (project) this.remember(last, o.threadId, project);
+            if (project)
+              this.remember(o.chatId ? this.alias(o.chatId, last) : last, o.threadId, project);
           }
         }
         this.s.put(key, { ...o, sentId: last, text: "", keys: undefined });
+        const batch = /^chat:out:batch:(\d+):/.exec(key)?.[1];
+        if (batch) {
+          const note = this.s.get<BatchNote>("chat:batch:" + batch);
+          if (note && note.msg !== last) this.s.put("chat:batch:" + batch, { ...note, msg: last });
+        }
         if (key.startsWith("chat:out:progress:") && o.revision)
           this.s.put("chat:progress:" + o.topicId + ":" + o.revision, last);
         const question = this.s.get(
           "chat:question-out:" + key.slice("chat:out:".length),
         );
         if (question)
-          this.s.put("chat:question:" + o.topicId + ":" + last, question);
+          this.s.put(
+            "chat:question:" + o.topicId + ":" + (o.chatId ? this.alias(o.chatId, last) : last),
+            question,
+          );
       } catch (e) {
         this.s.put(key, {
           ...o,
@@ -2635,6 +3287,9 @@ export class ChatBridge {
     return {
       lastError: this.lastError,
       fileRetries: this.fileRetries,
+      /** The last batch of messages: how many, how long it waited, how it ended. */
+      lastBatch: this.lastBatch,
+      sendRetries: this.sendRetries,
       pinEvents: this.s.get<PinEvent[]>("chat:pin-events") ?? [],
       deliveryErrors: this.s
         .list<Outbox>("chat:out:")

@@ -6,8 +6,18 @@ export const failureSchema = z.object({
   threadId: z.string(), requestId: z.string(), reason: z.string(), observedAt: z.number(),
 });
 export type Failure = z.infer<typeof failureSchema>;
+export const returnRequestSchema = z.object({
+  // Null until the held message is found in the queue (an inline send has no row yet when the hook runs).
+  threadId: z.string(), queuedMessageId: z.string().nullable(), at: z.number().default(0),
+});
 const recordSchema = chatSchema.extend({
   failure: failureSchema.nullable(), operation: z.string().nullable(),
+  // When the operation started; reconciliation waits before concluding nothing was created.
+  operationAt: z.number().nullable().default(null),
+  // providerId → earliest time it is worth trying again (limit reset, outage back-off).
+  cooldowns: z.record(z.string(), z.number()).default({}),
+  // A held message in the active fallback thread that should take the chat back home.
+  returnRequest: returnRequestSchema.nullable().default(null),
 });
 export type RecordState = z.infer<typeof recordSchema>;
 

@@ -150,10 +150,10 @@ function getStoredAccountEmail(): string | null {
 
 // Headless hosts (e.g. a VPS) have no Antigravity app and no language_server:
 // read the quota straight from Google with the ACP server's own OAuth login.
-const CLOUD_API = "https://cloudcode-pa.googleapis.com/v1internal";
-// Without an Antigravity User-Agent the API answers 403 "no valid license". The version is the
-// Antigravity CLI release this was verified with (03.11.2026); bump it if that 403 comes back.
-const CLOUD_USER_AGENT = `antigravity/1.4.12 ${process.platform}/${process.arch}`;
+const CLOUD_API = "https://daily-cloudcode-pa.googleapis.com/v1internal";
+// The quota service returns the current Gemini buckets for the Hub client.
+// The legacy CLI client omits them, and the non-daily endpoint can return stale balances.
+const CLOUD_USER_AGENT = `antigravity/hub/2.25.0 ${process.platform}/${process.arch === "x64" ? "amd64" : process.arch}`;
 // Refresh + parallel calls must stay well inside the server's 15 s host call.
 const CLOUD_TIMEOUT_MS = 5000;
 
@@ -216,38 +216,30 @@ async function cloudCall(token: string, method: string, payload: unknown): Promi
   return res.json();
 }
 
-// Proto3 JSON drops zero values, so a quota with a reset time but no fraction is exhausted.
-function remainingFraction(quota: any): number {
-  const value = quota?.remainingFraction;
-  if (typeof value === "number" && Number.isFinite(value)) return Math.max(0, Math.min(1, value));
-  return typeof quota?.resetTime === "string" ? 0 : 1;
-}
-
-function quotaWindow(id: string, label: string, kind: QuotaWindow["kind"], quota: any, model: string): QuotaWindow {
-  return {
-    id,
-    kind,
-    label,
-    usedPercent: Math.round((1 - remainingFraction(quota)) * 100),
-    resetsAt: typeof quota?.resetTime === "string" ? quota.resetTime : null,
-    model,
-  };
-}
-
-// kind stays "custom": for other kinds bb replaces the label with a long
-// "Five-hour limit · <model>" that gets truncated in the panel.
-// Only Gemini: bb runs Antigravity through ACP, which serves Gemini models only, so the
-// account's Claude/GPT quota could never be spent from bb and is left out of the panel.
-/** Gemini window from fetchAvailableModels. */
-export function cloudQuotaWindows(models: any): QuotaWindow[] {
-  // Gemini models carry per-model 5-hour quota; show the most exhausted one.
-  let gemini: any = null;
-  for (const info of Object.values<any>(models?.models ?? {})) {
-    const quota = info?.quotaInfo;
-    if (info?.modelProvider !== "MODEL_PROVIDER_GOOGLE" || typeof quota?.resetTime !== "string") continue;
-    if (!gemini || remainingFraction(quota) < remainingFraction(gemini)) gemini = quota;
+/** Shared Gemini quota buckets from retrieveUserQuotaSummary. */
+export function cloudQuotaWindows(summary: any): QuotaWindow[] {
+  if (!Array.isArray(summary?.groups)) return [];
+  const buckets = summary.groups.flatMap((group: any) => Array.isArray(group?.buckets) ? group.buckets : []);
+  const windows: QuotaWindow[] = [];
+  for (const [id, label] of [["gemini-weekly", "7d"], ["gemini-5h", "5h"]]) {
+    const bucket = buckets.find((item: any) => item?.bucketId === id);
+    const resetsAt = typeof bucket?.resetTime === "string" ? bucket.resetTime : null;
+    const fraction = bucket?.remainingFraction;
+    // Proto3 may omit zero. A missing fraction with a reset time means exhaustion.
+    const remaining = typeof fraction === "number" && Number.isFinite(fraction)
+      ? Math.max(0, Math.min(1, fraction))
+      : resetsAt ? 0 : null;
+    if (remaining === null) continue;
+    windows.push({
+      id,
+      kind: "custom", // bb displays the compact label for custom windows.
+      label,
+      usedPercent: Math.round((1 - remaining) * 100),
+      resetsAt,
+      model: "gemini",
+    });
   }
-  return gemini ? [quotaWindow("gemini-5h", "5h", "custom", gemini, "gemini")] : [];
+  return windows;
 }
 
 /** null when this host has no ACP login to read the quota with. */
@@ -257,13 +249,12 @@ export async function probeCloudQuota(): Promise<QuotaResult | null> {
   try {
     const token = await cloudAccessToken(acp);
     const project = acp.project_id || undefined;
-    const [models, assist] = await Promise.all([
-      cloudCall(token, "fetchAvailableModels", { project }),
+    const [summary, info] = await Promise.all([
+      cloudCall(token, "retrieveUserQuotaSummary", { project }),
       cloudCall(token, "loadCodeAssist", { metadata: { ideType: "ANTIGRAVITY" } }).catch(() => null),
     ]);
-    const windows = cloudQuotaWindows(models);
+    const windows = cloudQuotaWindows(summary);
     if (windows.length === 0) throw new Error("Google returned no Gemini quota.");
-    const info = assist;
     const tier: string = info?.paidTier?.name || info?.currentTier?.name || "";
     const planLabel = tier.includes("Ultra") ? "Ultra" : tier.includes("Pro") ? "Pro" : tier.includes("Free") ? "Free" : null;
     const emailMatch = /[?&]Email=([^&]+)/.exec(info?.manageSubscriptionUri ?? "");
@@ -288,10 +279,27 @@ export async function probeCloudQuota(): Promise<QuotaResult | null> {
   }
 }
 
+/** The ACP server keeps its settings even after it wipes or loses the login. */
+function acpServerConfigured(): boolean {
+  return fs.existsSync(path.join(os.homedir(), ".gemini", "antigravity-acp", "settings.json"));
+}
+
+/**
+ * Result when Google could not be asked because this host has no ACP login. A host that
+ * runs the ACP server is then signed out, not "not installed": bb shows the sign-in hint
+ * instead of silently dropping Antigravity from the usage panel.
+ */
+export function withoutAcpLogin(local: QuotaResult, acpConfigured: boolean): QuotaResult {
+  if (!local.ok && local.error === "not_installed" && acpConfigured) {
+    return { ...local, error: "unauthenticated" };
+  }
+  return local;
+}
+
 export async function probeQuota(): Promise<QuotaResult> {
   const local = await probeLanguageServerQuota();
   if (local.ok) return local;
-  return (await probeCloudQuota()) ?? local;
+  return (await probeCloudQuota()) ?? withoutAcpLogin(local, acpServerConfigured());
 }
 
 async function probeLanguageServerQuota(): Promise<QuotaResult> {

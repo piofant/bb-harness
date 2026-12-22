@@ -10,8 +10,8 @@ it.each(['root','child'])('opening an existing connected native thread %s keeps 
  const view=renderSlot(app.appOverlays[0]!,{},{context:{threadId},rpc:{get:()=>continued}});
  try{await act(async()=>{});expect(view.inspection.navigateCalls).toEqual([]);}finally{view.lifecycle.unmount();}
 });
-it('handoff while source is open automatically follows its new native continuation',async()=>{
- const app=await loadPluginApp(()=>import('../app'));let current=chat;
+it.each([chat,null])('handoff follows the continuation for an already open thread',async(initial)=>{
+ const app=await loadPluginApp(()=>import('../app'));let current=initial;
  const view=renderSlot(app.appOverlays[0]!,{},{context:{threadId:'root'},rpc:{get:()=>current}});
  try{
   await act(async()=>{});expect(view.inspection.navigateCalls).toEqual([]);
@@ -65,4 +65,23 @@ it('blocked continuation exposes recovery and its reason',async()=>{
   await view.findByText('Автопереход остановлен');expect(view.getByText('permission mismatch')).toBeDefined();
   fireEvent.click(view.getByRole('button',{name:'Повторить переход'}));await waitFor(()=>expect(view.inspection.navigateCalls).toEqual([{method:'toThread',threadId:'gemini'}]));
  }finally{view.lifecycle.unmount();}
+});
+
+
+it('shows the source timeline on demand in the continuation header', async () => {
+ const app = await loadPluginApp(() => import('../app'));
+ const slot = app.threadHeaderRows.find(row => row.id === 'previous-conversation-history')!;
+ const view = renderSlot(slot, {threadId:'child',projectId:'p',environment:null}, {rpc:{get:()=>continued}});
+ try {
+  const toggle = await view.findByRole('button',{name:/Предыдущая переписка/});
+  expect(toggle.getAttribute('aria-expanded')).toBe('false');
+  expect(view.queryByTestId('bb-thread-chat')).toBeNull();
+  fireEvent.click(toggle);
+  expect(toggle.getAttribute('aria-expanded')).toBe('true');
+  expect(view.getByTestId('bb-thread-chat').getAttribute('data-thread-id')).toBe('root');
+  fireEvent.click(view.getByRole('button',{name:'Открыть исходный тред'}));
+  expect(view.inspection.navigateCalls).toEqual([{method:'toThread',threadId:'root'}]);
+  fireEvent.click(toggle);
+  expect(view.queryByTestId('bb-thread-chat')).toBeNull();
+ } finally { view.lifecycle.unmount(); }
 });

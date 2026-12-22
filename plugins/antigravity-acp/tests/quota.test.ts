@@ -1,35 +1,61 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { cloudQuotaWindows } from "../quota.ts";
+import { cloudQuotaWindows, withoutAcpLogin } from "../quota.ts";
 
-const models = {
-  models: {
-    "gemini-3.8-flash-tiered": { modelProvider: "MODEL_PROVIDER_GOOGLE", quotaInfo: { remainingFraction: 0.4, resetTime: "2026-11-03T21:00:00Z" } },
-    "gemini-3-flash": { modelProvider: "MODEL_PROVIDER_GOOGLE", quotaInfo: { remainingFraction: 0.9, resetTime: "2026-11-03T21:00:00Z" } },
-    // Internal autocomplete models have no reset time and must not count.
-    "tab_flash_lite_preview": { quotaInfo: { remainingFraction: 0 } },
-    // Claude/GPT quota cannot be spent through ACP and stays out of the panel.
-    "claude-opus-5-5-high": { modelProvider: "MODEL_PROVIDER_ANTHROPIC", quotaInfo: { remainingFraction: 0, resetTime: "2026-11-03T21:00:00Z" } },
-  },
+const weeklyReset = "2026-12-03T15:25:50Z";
+const fiveHourReset = "2026-11-26T20:25:50Z";
+const summary = {
+  groups: [
+    {
+      displayName: "Gemini Models",
+      buckets: [
+        { bucketId: "gemini-weekly", window: "weekly", remainingFraction: 0.748784, resetTime: weeklyReset },
+        { bucketId: "gemini-5h", window: "5h", remainingFraction: 0, resetTime: fiveHourReset },
+      ],
+    },
+    {
+      displayName: "Claude and GPT models",
+      buckets: [
+        { bucketId: "3p-5h", window: "5h", remainingFraction: 1 },
+      ],
+    },
+  ],
 };
 
-test("cloudQuotaWindows: one window for the most exhausted Gemini model", () => {
-  assert.deepEqual(cloudQuotaWindows(models), [
-    { id: "gemini-5h", kind: "custom", label: "5h", usedPercent: 60, resetsAt: "2026-11-03T21:00:00Z", model: "gemini" },
+test("cloudQuotaWindows: uses the Gemini weekly and five-hour buckets from Google", () => {
+  assert.deepEqual(cloudQuotaWindows(summary), [
+    { id: "gemini-weekly", kind: "custom", label: "7d", usedPercent: 25, resetsAt: weeklyReset, model: "gemini" },
+    { id: "gemini-5h", kind: "custom", label: "5h", usedPercent: 100, resetsAt: fiveHourReset, model: "gemini" },
   ]);
 });
 
 test("cloudQuotaWindows: a reset time without a fraction means the quota is exhausted", () => {
   const exhausted = {
-    models: {
-      "gemini-3.8-flash-tiered": { modelProvider: "MODEL_PROVIDER_GOOGLE", quotaInfo: { resetTime: "2026-11-03T21:00:00Z" } },
-      "gemini-3-flash": { modelProvider: "MODEL_PROVIDER_GOOGLE", quotaInfo: { remainingFraction: 1, resetTime: "2026-11-03T21:00:00Z" } },
-    },
+    groups: [{ buckets: [{ bucketId: "gemini-5h", window: "5h", resetTime: fiveHourReset }] }],
   };
-  assert.deepEqual(cloudQuotaWindows(exhausted).map((w) => [w.id, w.usedPercent]), [["gemini-5h", 100]]);
+  assert.equal(cloudQuotaWindows(exhausted)[0]?.usedPercent, 100);
 });
 
-test("cloudQuotaWindows: empty or malformed responses give no windows", () => {
+test("cloudQuotaWindows: explicit unused quota may have no reset, but missing Gemini data gives no windows", () => {
+  const unused = {
+    groups: [{ buckets: [{ bucketId: "gemini-weekly", window: "weekly", remainingFraction: 1 }] }],
+  };
+  assert.deepEqual(cloudQuotaWindows(unused), [
+    { id: "gemini-weekly", kind: "custom", label: "7d", usedPercent: 0, resetsAt: null, model: "gemini" },
+  ]);
+  assert.deepEqual(cloudQuotaWindows({ groups: [summary.groups[1]] }), []);
+  assert.deepEqual(cloudQuotaWindows({ groups: {} }), []);
   assert.deepEqual(cloudQuotaWindows(null), []);
-  assert.deepEqual(cloudQuotaWindows({ models: { x: null } }), []);
+});
+
+const notInstalled = { ok: false, error: "not_installed", accountEmail: null, planLabel: null, windows: [] };
+
+test("withoutAcpLogin: a host with the ACP server but no login is signed out, not uninstalled", () => {
+  assert.deepEqual(withoutAcpLogin(notInstalled, true), { ...notInstalled, error: "unauthenticated" });
+});
+
+test("withoutAcpLogin: keeps not_installed without the ACP server and other errors as they are", () => {
+  assert.deepEqual(withoutAcpLogin(notInstalled, false), notInstalled);
+  const notRunning = { ...notInstalled, error: "Antigravity language server is not running.", accountEmail: "a@b.c" };
+  assert.deepEqual(withoutAcpLogin(notRunning, true), notRunning);
 });

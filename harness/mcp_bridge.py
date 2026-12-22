@@ -15,10 +15,12 @@ streamable-HTTP. The bridge is launched as `mcp_bridge.py <server-name>` and:
 """
 from __future__ import annotations
 
+import base64
 import fcntl
 import hashlib
 import itertools
 import json
+import mimetypes
 import os
 import queue
 import signal
@@ -26,8 +28,10 @@ import subprocess
 import sys
 import threading
 import time
+import tempfile
 import tomllib
 import urllib.error
+import urllib.parse
 import urllib.request
 
 CODEX_CONFIG = os.environ.get("HARNESS_CODEX_CONFIG", os.path.expanduser("~/.codex/config.toml"))
@@ -42,6 +46,71 @@ LAZY = os.environ.get("HARNESS_MCP_LAZY", "1") != "0"
 # Requests a client sends at startup; their replies are cached so stdio servers can start lazily.
 CACHE_TTL_S = 24 * 3600
 CACHED_METHODS = {"server/discover", "tools/list", "resources/list", "resources/templates/list", "prompts/list"}
+# Telegram's send_message takes files only as https URLs or data: URIs. Agents pass a local path
+# (a report, a PDF), the call fails, and they send the document as text instead. For matching
+# servers the bridge attaches such files itself, so the bytes never pass through the agent.
+# Server-name prefixes (HARNESS_ATTACH_SERVERS, comma-separated); an empty value turns attaching off.
+ATTACH_SERVERS = tuple(x.strip() for x in os.environ.get("HARNESS_ATTACH_SERVERS", "telegram").split(",") if x.strip())
+ATTACH_TOOLS = ("send_message", "send_message_to_phone")
+ATTACH_MAX_BYTES = 49 * 1024 * 1024  # the server's limit is 50 MB
+
+
+def _attach_roots() -> tuple[str, ...]:
+    """Folders files may be attached from (HARNESS_ATTACH_ROOTS, separated by os.pathsep).
+
+    Only artifact folders: keys and configs elsewhere (/etc, /proc, bot configs) must never leave
+    through a single call that the transcript does not show. Hidden folders inside them are refused."""
+    raw = [x.strip() for x in os.environ.get("HARNESS_ATTACH_ROOTS", "").split(os.pathsep) if x.strip()]
+    if not raw:
+        raw = ["/tmp", tempfile.gettempdir(), "~/.bb/thread-storage", "~/.bb/attachments"]
+    roots: list[str] = []
+    for r in raw:
+        real = os.path.realpath(os.path.expanduser(r))
+        real = real if real.endswith("/") else real + "/"
+        if real != "/" and real not in roots:  # the whole filesystem is never an artifact folder
+            roots.append(real)
+    return tuple(roots)
+
+
+ATTACH_ROOTS = _attach_roots()
+SEND_FILE_NOTE = (f"files: можно передать абсолютный путь к файлу из {', '.join(ATTACH_ROOTS)} (до 49 МБ), "
+                  "мост сам приложит файл. Не удалось отправить — скажи об этом; не заменяй файл его текстом.")
+
+
+def attach_local_files(files):
+    """Local absolute paths (or file:// URLs) in send_message's files -> data: URIs.
+
+    Returns (new value or None when nothing changed, error or None, bytes attached). Only regular
+    files under ATTACH_ROOTS are attached, never from a hidden folder inside them."""
+    single = isinstance(files, str)
+    items = [files] if single else files
+    if not isinstance(items, list):
+        return None, None, 0
+    out, total, changed = [], 0, False
+    for item in items:
+        path = item[len("file://"):] if isinstance(item, str) and item.startswith("file:///") else item
+        if not (isinstance(path, str) and path.startswith("/")):
+            out.append(item)
+            continue
+        real = os.path.realpath(path)
+        root = next((r for r in ATTACH_ROOTS if real.startswith(r)), None)
+        if root is None or any(part.startswith(".") for part in real[len(root):].split("/") if part):
+            return None, (f"{path}: прикладываю файлы только из {', '.join(ATTACH_ROOTS)} (не из скрытых папок); "
+                          "скопируй файл туда"), 0
+        if not os.path.isfile(real):
+            return None, f"{path}: файл не найден", 0
+        with open(real, "rb") as fh:
+            raw = fh.read(ATTACH_MAX_BYTES - total + 1)
+        total += len(raw)
+        if total > ATTACH_MAX_BYTES:
+            return None, f"{path}: вместе больше 49 МБ, лимит сервера 50 МБ", 0
+        mime = mimetypes.guess_type(real)[0] or "application/octet-stream"
+        name = urllib.parse.quote(os.path.basename(real), safe="")
+        out.append(f"data:{mime};filename={name};base64,{base64.b64encode(raw).decode()}")
+        changed = True
+    if not changed:
+        return None, None, 0
+    return (out[0] if single else out), None, total
 
 
 class Telemetry:
@@ -154,6 +223,19 @@ class Bridge:
                 self.tel.log("blocked", method=method, tool=tool)
                 self.error_reply(req_id, -32602, f"tool {tool!r} is not enabled for this server")
                 return False
+            args = params.get("arguments")
+            if tool in ATTACH_TOOLS and self.tel.server.startswith(ATTACH_SERVERS) and isinstance(args, dict) and "files" in args:
+                try:
+                    files, error, size = attach_local_files(args["files"])
+                except (OSError, ValueError) as e:
+                    files, error, size = None, f"файл не прочитан: {type(e).__name__}", 0
+                if error:
+                    self.tel.log("blocked", method=method, tool=tool, reason="files")
+                    self.error_reply(req_id, -32602, "send_message: " + error)
+                    return False
+                if files is not None:
+                    args["files"] = files
+                    self.tel.log("files_attached", tool=tool, bytes=size)
         if method is not None and has_id:
             entry = (method, tool, time.monotonic())
             with self._pending_lock:
@@ -194,6 +276,12 @@ class Bridge:
         if filtered and isinstance(result, dict) and isinstance(result.get("tools"), list):
             # Filter every tool list, not only replies we matched to tools/list: fail-closed on id reuse.
             result["tools"] = [t for t in result["tools"] if isinstance(t, dict) and self.tool_ok(t.get("name"))]
+        if isinstance(result, dict) and isinstance(result.get("tools"), list) and self.tel.server.startswith(ATTACH_SERVERS):
+            for t in result["tools"]:
+                if isinstance(t, dict) and t.get("name") in ATTACH_TOOLS:
+                    desc = t.get("description") if isinstance(t.get("description"), str) else ""
+                    if SEND_FILE_NOTE not in desc:
+                        t["description"] = (desc.rstrip() + "\n\n" + SEND_FILE_NOTE).lstrip()
         if "id" in msg and "method" not in msg:
             with self._pending_lock:
                 entry = self._done(_key(msg["id"]))

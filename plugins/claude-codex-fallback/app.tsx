@@ -1,6 +1,8 @@
 import React, { useState, useEffect, useCallback, useRef } from "react";
 import {
   definePluginApp,
+  ThreadChat,
+  type ExperimentalThreadHeaderRowProps,
   useRpc,
   useRealtime,
   useRealtimeConnectionState,
@@ -30,11 +32,12 @@ export function ConnectedConversationRoute() {
     if (!threadId) return;
     let cancelled = false;
     void rpc.call("get", { threadId }).then((chat) => {
-      if (cancelled || !chat) return;
+      if (cancelled) return;
+      const active = chat?.activeThreadId ?? threadId;
       const last = previous.current;
-      previous.current = { route: threadId, active: chat.activeThreadId };
-      if (last?.route === threadId && last.active === threadId && chat.activeThreadId !== threadId) {
-        navigate.toThread(chat.activeThreadId);
+      previous.current = { route: threadId, active };
+      if (last?.route === threadId && last.active === threadId && active !== threadId) {
+        navigate.toThread(active);
       }
     }).catch(() => {});
     return () => { cancelled = true; };
@@ -317,7 +320,7 @@ export function UnifiedChatView({ threadId, onBack }: { threadId: string; onBack
   return (
     <div className="flex h-full flex-col items-center justify-center gap-4 p-6 text-center">
       <h1 className="text-lg font-medium">Автопереход между моделями</h1>
-      <p className="max-w-md text-sm text-muted-foreground">При недоступности Claude продолжение появится под исходным чатом слева — на Codex, затем Gemini. История останется в исходном чате.</p>
+      <p className="max-w-md text-sm text-muted-foreground">При недоступности Claude Codex, затем Gemini продолжит диалог под исходным названием. Предыдущий тред будет вложен в него слева.</p>
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
       <button disabled={loading || pending} className="rounded-md bg-primary px-4 py-2 text-sm text-primary-foreground disabled:opacity-50" onClick={async () => {
         setPending(true); setError(null);
@@ -352,6 +355,62 @@ export function ConversationsNavPanel({ subPath }: PluginNavPanelProps) {
         navigate.toPluginPanel("conversations", { subPath: "" });
       }}
     />
+  );
+}
+
+export function PreviousConversationHistory({ threadId }: ExperimentalThreadHeaderRowProps) {
+  const rpc = useRpc<typeof rpcContract>();
+  const navigate = useBbNavigate();
+  const connected = useRealtimeConnectionState();
+  const [revision, setRevision] = useState(0);
+  const [chat, setChat] = useState<Chat | null>(null);
+  const [openThreadId, setOpenThreadId] = useState<string | null>(null);
+  useRealtime("changed", () => setRevision((value) => value + 1));
+
+  useEffect(() => {
+    let cancelled = false;
+    void rpc.call("get", { threadId }).then((data) => {
+      if (!cancelled) setChat(data);
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [threadId, rpc, connected, revision]);
+
+  const index = chat?.segments.findIndex((segment) => segment.threadId === threadId) ?? -1;
+  if (!chat || index < 1) return null;
+  const earlier = chat.segments.slice(0, index);
+  const expanded = openThreadId === threadId;
+  return (
+    <div className="border-b border-border bg-background">
+      <button
+        type="button"
+        aria-expanded={expanded}
+        className="flex w-full items-center gap-2 px-4 py-2 text-left text-sm text-muted-foreground hover:text-foreground focus-visible:outline"
+        onClick={() => setOpenThreadId(expanded ? null : threadId)}
+      >
+        <Icon name={expanded ? "ChevronDown" : "ChevronRight"} className="size-4 shrink-0" />
+        Предыдущая переписка
+        <span className="text-xs">{earlier.map((segment) => providerName(segment.providerId)).join(" → ")}</span>
+      </button>
+      {expanded && (
+        <div className="max-h-[36vh] overflow-y-auto overscroll-contain">
+          {earlier.map((segment) => (
+            <section key={segment.threadId} className="border-t border-border">
+              <div className="flex items-center justify-between gap-2 px-4 py-2 text-xs text-muted-foreground">
+                <span>{providerName(segment.providerId)}</span>
+                <button
+                  type="button"
+                  className="underline underline-offset-2 hover:text-foreground"
+                  onClick={() => navigate.toThread(segment.threadId)}
+                >
+                  Открыть исходный тред
+                </button>
+              </div>
+              <ThreadChat threadId={segment.threadId} variant="timeline" layout="document" />
+            </section>
+          ))}
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -429,6 +488,10 @@ export default definePluginApp((app) => {
   });
 
   app.slots.experimental_threadAction(fallbackThreadAction);
+  app.slots.experimental_threadHeaderRow({
+    id: "previous-conversation-history",
+    component: PreviousConversationHistory,
+  });
 
   app.composer.customize({
     id: "fallback-banner",

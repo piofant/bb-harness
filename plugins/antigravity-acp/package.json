@@ -3,7 +3,7 @@
   "version": "0.2.7",
   "type": "module",
   "scripts": {
-    "test": "node --import tsx --test tests/model-utils.test.ts tests/quota.test.ts tests/claude-limits.test.ts test/wrapper-render.test.mjs test/wrapper-proxy.test.mjs test/install-handshake.test.mjs test/prompt-hooks.test.mjs"
+    "test": "node --import tsx --test tests/model-utils.test.ts tests/quota.test.ts tests/claude-limits.test.ts tests/probe-session.test.ts test/wrapper-render.test.mjs test/wrapper-proxy.test.mjs test/install-handshake.test.mjs test/prompt-hooks.test.mjs test/steer-queue.test.mjs test/steer-hook.test.mjs test/steer-bridge.test.mjs test/steer-wrapper-fallback.test.mjs test/session-repair-wrapper.test.mjs test/file-links.test.mjs test/read-flush.test.mjs"
   },
   "engines": {
     "bb": ">=0.42",

@@ -1,0 +1,1 @@
+Worker threads stay hidden while they work and come back when they need you: a question, a failure, or finished work you have not opened. A «Внимание» page lists what waits on you, what runs and what was settled.

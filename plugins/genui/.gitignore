@@ -1,0 +1,4 @@
+dist/
+node_modules/
+# фикстуры галереи и тестов, их читают тесты
+!gallery/data/**/*.log

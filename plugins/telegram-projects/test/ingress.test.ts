@@ -199,3 +199,88 @@ test("an over-long or odd mime type falls back, so the update always fits the br
   assert.equal(voice.kind === "chat" && voice.input.voice?.mime, "audio/ogg");
   assert.ok(voice.kind === "chat" && inputSchema.safeParse(voice.input).success);
 });
+
+// Extra users: trusted second accounts of the owner, in the one-chat layout only.
+const EXTRA = 100000002;
+const fromExtra = (text: string, extra: Record<string, unknown> = {}) => ({
+  update_id: 50,
+  message: { message_id: 5, chat: { id: EXTRA, type: "private" }, from: { id: EXTRA }, text, ...extra },
+});
+test("an extra user's message is the owner's conversation, answered in the extra user's chat", () => {
+  const r = route(fromExtra("привет", { reply_to_message: { message_id: 3 } }), OWNER_ID, undefined, true, [EXTRA]);
+  assert.equal(r.kind, "chat");
+  const input = r.kind === "chat" ? r.input : undefined;
+  assert.equal(input?.ownerId, OWNER_ID);
+  assert.equal(input?.chatId, EXTRA);
+  assert.equal(input?.topicId, 0);
+  assert.equal(input?.text, "привет");
+  // The reply id stays as Telegram gave it; the bridge maps it through the extra chat's aliases.
+  assert.equal(input?.replyTo, 3);
+  const voice = route(fromExtra("", { text: undefined, voice: { file_id: "v", duration: 2 } }), OWNER_ID, undefined, true, [EXTRA]);
+  assert.equal(voice.kind === "chat" && voice.input.voice?.fileId, "v");
+  const cb = route(
+    { update_id: 51, callback_query: { id: "c1", from: { id: EXTRA }, data: "bb:x", message: { message_id: 9, chat: { id: EXTRA, type: "private" } } } },
+    OWNER_ID, undefined, true, [EXTRA],
+  );
+  assert.equal(cb.kind === "chat" && cb.input.callback, "bb:x");
+  assert.equal(cb.kind === "chat" && cb.input.chatId, EXTRA);
+});
+test("someone not on the extra list stays a stranger; extras need the one-chat layout", () => {
+  assert.deepEqual(route(fromExtra("привет"), OWNER_ID, undefined, true, [123]), { kind: "stranger", chatId: EXTRA });
+  assert.deepEqual(route(fromExtra("привет"), OWNER_ID, undefined, true), { kind: "stranger", chatId: EXTRA });
+  assert.deepEqual(route(fromExtra("привет"), OWNER_ID, undefined, false, [EXTRA]), { kind: "stranger", chatId: EXTRA });
+  // Before pairing an extra user cannot become anything.
+  assert.equal(route(fromExtra("привет"), undefined, "123456", true, [EXTRA]).kind, "ignore");
+});
+test("extra users setting: ids by commas or spaces, junk dropped, empty by default", async () => {
+  const { parseExtraUsers } = await import("../settings");
+  assert.deepEqual(parseExtraUsers("100000002, 42 42;x -5 1e3"), [100000002, 42]);
+  assert.deepEqual(parseExtraUsers(""), []);
+  assert.deepEqual(parseExtraUsers(undefined), []);
+});
+
+test("a phase button pressed by an extra user is ignored: phases answer to the owner", () => {
+  const cb = route(
+    { update_id: 52, callback_query: { id: "c2", from: { id: EXTRA }, data: "ph:y:p1:t", message: { message_id: 9, chat: { id: EXTRA, type: "private" } } } },
+    OWNER_ID, undefined, true, [EXTRA],
+  );
+  assert.deepEqual(cb, { kind: "ignore", callbackId: "c2" });
+});
+test("a forward keeps its author and time: user, hidden user, channel and the older fields", () => {
+  const msg = (extra: object) =>
+    routeUpdate({ update_id: 9, message: { message_id: 4, chat, from, text: "/tasks чужое", ...extra } });
+  const input = (extra: object) => {
+    const r = msg(extra);
+    assert.equal(r.kind, "chat", "a forwarded «/tasks» is words, never the bot's command");
+    return r.kind === "chat" ? r.input : undefined;
+  };
+  assert.deepEqual(
+    input({ forward_origin: { type: "user", date: 1700000000, sender_user: { id: 5, first_name: "Анна", last_name: "Смирнова" } } })?.forward,
+    { from: "Анна Смирнова", date: 1700000000 },
+  );
+  assert.deepEqual(input({ forward_origin: { type: "hidden_user", date: 1, sender_user_name: "Аноним" } })?.forward, {
+    from: "Аноним",
+    date: 1,
+  });
+  assert.deepEqual(
+    input({ forward_origin: { type: "channel", date: 2, chat: { id: -1, title: "Новости" }, author_signature: "Иван" } })?.forward,
+    { from: "Новости (Иван)", date: 2 },
+  );
+  assert.deepEqual(input({ forward_date: 3, forward_from: { id: 1, username: "dan" } })?.forward, { from: "@dan", date: 3 });
+  const own = msg({ text: "просто текст" });
+  assert.equal(own.kind === "chat" && own.input.forward, undefined);
+  assert.equal(msg({}).kind, "tasks", "the owner's own «/tasks» stays a command");
+  // A forwarded sticker still has its place in a batch.
+  const r = routeUpdate({
+    update_id: 10,
+    message: { message_id: 5, chat, from, sticker: { file_id: "s", emoji: "👍" }, forward_origin: { type: "hidden_user", date: 4, sender_user_name: "X" } },
+  });
+  assert.equal(r.kind === "chat" && r.input.text, "(стикер 👍)");
+});
+test("forward names lose bidi and line-separator characters that could disguise the header", () => {
+  const r = routeUpdate({
+    update_id: 11,
+    message: { message_id: 6, chat, from, text: "x", forward_origin: { type: "hidden_user", date: 1, sender_user_name: "Ан\u202eна\u2028Смирнова" } },
+  });
+  assert.equal(r.kind === "chat" && r.input.forward?.from, "Ан на Смирнова");
+});

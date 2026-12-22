@@ -252,12 +252,17 @@ def test_backup_killed_export_leaves_no_fresh_looking_archive(tmp_path):
     assert not (backups / ".partial").exists()
 
 
-def fake_rclone(tmp_path, listing):
+def fake_rclone(tmp_path, listing, remotes="bbcrypt: crypt\ngdrive: drive", verify_ok=True):
+    """rclone-заглушка: пишет вызовы в файл; lsf отдаёт listing, check/cryptcheck — совпавший файл."""
     calls = tmp_path / "rclone-calls"
     script = tmp_path / "bin/rclone"
     script.parent.mkdir(exist_ok=True)
+    match = ('inc=""; while [ $# -gt 0 ]; do [ "$1" = --include ] && inc=$2; shift; done; '
+             'echo "${inc#/}"' if verify_ok else 'exit 1')
     script.write_text(f'#!/bin/sh\necho "$@" >> {calls}\n'
-                      f'[ "$1" = lsf ] && printf "%s\\n" {" ".join(listing)}\nexit 0\n')
+                      f'[ "$1" = lsf ] && printf "%s\\n" {" ".join(listing)}\n'
+                      f'[ "$1" = listremotes ] && printf "{remotes}\\n"\n'
+                      f'case "$1" in check|cryptcheck) {match};; esac\nexit 0\n')
     script.chmod(0o755)
     return script.parent, calls
 
@@ -307,3 +312,201 @@ def test_backup_second_concurrent_run_is_skipped(tmp_path):
     assert result.returncode == 1
     assert "SKIP" in (backups / "backup.log").read_text()
     assert not list(backups.glob("bb-*.tgz"))
+
+
+# --- обновление 21.12: сверка выгрузки, ожидание выгрузки, локальный Bot API ------------------
+
+def seed_backups(backups, names):
+    backups.mkdir(exist_ok=True)
+    for i, name in enumerate(names):
+        (backups / name).write_text("old")
+        stamp = time.time() - (10 - i) * 3600
+        os.utime(backups / name, (stamp, stamp))
+
+
+@pytest.mark.parametrize("remote, command", [("bbcrypt:", "cryptcheck"), ("gdrive:bb-backups", "check"),
+                                             ("unknown:", "check")])
+def test_backup_verifies_upload_with_matching_command(tmp_path, remote, command):
+    bindir, calls = fake_rclone(tmp_path, [])
+    result = backup(tmp_path, fake_bb(tmp_path), BB_BACKUP_REMOTE=remote, PATH=f"{bindir}:{os.environ['PATH']}")
+    assert result.returncode == 0, result.stderr
+    verbs = [line.split()[0] for line in calls.read_text().splitlines()]
+    assert command in verbs and ({"check", "cryptcheck"} - {command}).isdisjoint(verbs)
+    assert " upload ok " in (tmp_path / "backups/backup.log").read_text()
+
+
+def test_backup_keeps_one_local_copy_after_verified_upload(tmp_path):
+    backups = tmp_path / "backups"
+    seed_backups(backups, ["bb-20260101-010000.tgz", "bb-20260102-010000.tgz"])
+    bindir, _ = fake_rclone(tmp_path, [])
+    result = backup(tmp_path, fake_bb(tmp_path), BB_BACKUP_REMOTE="bbcrypt:", PATH=f"{bindir}:{os.environ['PATH']}")
+    assert result.returncode == 0, result.stderr
+    archives = list(backups.glob("bb-*.tgz"))
+    assert len(archives) == 1 and archives[0].read_text() == "data\n"
+
+
+def test_backup_unverified_upload_fails_and_keeps_local_copies(tmp_path):
+    backups = tmp_path / "backups"
+    seed_backups(backups, ["bb-20260101-010000.tgz", "bb-20260102-010000.tgz"])
+    bindir, calls = fake_rclone(tmp_path, [f"bb-2026010{i}-010000.tgz" for i in range(1, 6)], verify_ok=False)
+    result = backup(tmp_path, fake_bb(tmp_path), BB_BACKUP_REMOTE="bbcrypt:", PATH=f"{bindir}:{os.environ['PATH']}")
+    assert result.returncode == 1
+    assert len(list(backups.glob("bb-*.tgz"))) == 2  # KEEP_LOCAL, а не 1
+    assert " upload FAIL " in (backups / "backup.log").read_text()
+    assert "deletefile" not in calls.read_text()  # в облаке ничего не удаляем
+
+
+def test_backup_passes_export_timeout_preload_to_bb(tmp_path):
+    script = tmp_path / "fake-bb-env"
+    script.write_text('#!/bin/sh\nout=""; while [ $# -gt 0 ]; do [ "$1" = --out ] && out=$2; shift; done\n'
+                      f'echo "$NODE_OPTIONS" > {tmp_path}/node-options; echo data > "$out"; echo "{{}}"\n')
+    script.chmod(0o755)
+    assert backup(tmp_path, script).returncode == 0
+    assert (tmp_path / "node-options").read_text().strip() == f"--require={KIT / 'bb-export-timeout.cjs'}"
+    assert backup(tmp_path, script, BB_EXPORT_PRELOAD="").returncode == 0
+    assert (tmp_path / "node-options").read_text().strip() == ""
+
+
+BB_NODE = Path.home() / ".local/share/bb-runtime/node_modules/.bin/node"
+
+
+@pytest.mark.skipif(not BB_NODE.exists(), reason="нет Node из bb-runtime")
+def test_export_timeout_preload_applies_only_to_export(tmp_path):
+    class Slow(BaseHTTPRequestHandler):
+        def do_GET(self):
+            time.sleep(1.5)
+            try:
+                self.send_response(200)
+                self.end_headers()
+            except OSError:
+                pass
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Slow)
+    Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    js = ("Promise.all(['/api/server/export','/api/other'].map(p=>fetch(process.argv[1]+p)"
+          ".then(r=>p+':'+r.status,e=>p+':'+(e.cause&&e.cause.code)))).then(x=>console.log(x.join(' ')))")
+    try:
+        out = run([str(BB_NODE), f"--require={KIT / 'bb-export-timeout.cjs'}", "-e", js, base],
+                  env={"BB_EXPORT_HEADERS_TIMEOUT_MS": "300"}, timeout=30).stdout
+    finally:
+        server.shutdown()
+    assert "/api/server/export:UND_ERR_HEADERS_TIMEOUT" in out  # ожидание задаёт предзагрузка
+    assert "/api/other:200" in out  # остальные запросы не тронуты
+
+
+def test_watchdog_names_cloud_quota_as_upload_failure_reason(tmp_path, health_server):
+    backups = tmp_path / "backups"
+    backups.mkdir()
+    (backups / "bb-20260102-010000.tgz").write_bytes(b"x")
+    (backups / "backup.log").write_text(
+        "2026-01-01T01:05:00+00:00 ok bb-20260101-010000.tgz 1 bytes\nold storageQuotaExceeded\n"
+        "2026-01-02T01:05:00+00:00 ok bb-20260102-010000.tgz 1 bytes\n"
+        "ERROR : googleapi: Error 403: The user's Drive storage quota has been exceeded., storageQuotaExceeded\n"
+        "2026-01-02T01:06:00+00:00 upload FAIL bb-20260102-010000.tgz\n")
+    assert "не ушла в облако: в облаке кончилось место" in watchdog(tmp_path, health_server, backups)
+
+
+def test_watchdog_alerts_when_local_bot_api_is_down_and_back(tmp_path, health_server):
+    dead_api = f"http://127.0.0.1:{free_port()}"
+    api_file = tmp_path / "api_url"
+    api_file.write_text(dead_api + "\n")
+    env = {"DRY_RUN": "1", "BB_HEALTH_URL": health_server, "BB_WATCHDOG_ENV": str(tmp_path / "missing.env"),
+           "BB_WATCHDOG_STATE": str(tmp_path / "state.json"), "BB_BACKUP_DIR": "",
+           "TELEGRAM_API_FILE": str(api_file), "BOTAPI_UNIT": "bb-test-unit-that-does-not-exist"}
+    outs = [run([sys.executable, "-I", str(KIT / "bb-watchdog.py")], env=env).stdout for _ in range(3)]
+    assert outs[0] == "" and "🔴 Локальный Telegram Bot API не отвечает" in outs[1] and outs[2] == ""
+    api_file.write_text(health_server.rsplit("/", 1)[0])  # ответ 200 на корень — сервер жив
+    assert "✅ Локальный Telegram Bot API снова отвечает" in run(
+        [sys.executable, "-I", str(KIT / "bb-watchdog.py")], env=env).stdout
+
+
+def test_watchdog_falls_back_to_cloud_when_local_bot_api_is_down(tmp_path):
+    got = []
+
+    class Cloud(BaseHTTPRequestHandler):
+        def do_POST(self):
+            got.append(self.path)
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    cloud = HTTPServer(("127.0.0.1", 0), Cloud)
+    Thread(target=cloud.serve_forever, daemon=True).start()
+    dead = f"http://127.0.0.1:{free_port()}"
+    env = {"BB_HEALTH_URL": dead + "/health", "BB_UNIT": "bb-test-unit-that-does-not-exist",
+           "BB_WATCHDOG_ENV": str(tmp_path / "missing.env"), "BB_WATCHDOG_STATE": str(tmp_path / "s.json"),
+           "BB_BACKUP_DIR": "", "TELEGRAM_BOT_TOKEN": "123:fake", "TELEGRAM_CHAT_ID": "1", "DRY_RUN": "",
+           "TELEGRAM_API": dead, "TELEGRAM_CLOUD_API": f"http://127.0.0.1:{cloud.server_port}",
+           "TELEGRAM_CLOUD_FALLBACK": "1"}
+    try:
+        for _ in range(2):
+            result = run([sys.executable, "-I", str(KIT / "bb-watchdog.py")], env=env)
+            assert result.returncode == 0, result.stderr
+    finally:
+        cloud.shutdown()
+    assert got and all(path == "/bot123:fake/sendMessage" for path in got)
+    assert json.loads((tmp_path / "s.json").read_text())["alerted"] is True
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "abc"])
+def test_backup_rejects_bad_keep_values(tmp_path, value):
+    result = backup(tmp_path, fake_bb(tmp_path), BB_BACKUP_KEEP_LOCAL_UPLOADED=value)
+    assert result.returncode == 2 and "BB_BACKUP_KEEP_LOCAL_UPLOADED" in result.stderr
+    assert not list((tmp_path / "backups").glob("bb-*.tgz"))
+
+
+def test_backup_logs_missing_preload_and_unknown_remote_type(tmp_path):
+    bindir, _ = fake_rclone(tmp_path, [], remotes="")
+    result = backup(tmp_path, fake_bb(tmp_path), BB_BACKUP_REMOTE="mystery:", BB_EXPORT_PRELOAD=str(tmp_path / "nope.cjs"),
+                    PATH=f"{bindir}:{os.environ['PATH']}")
+    assert result.returncode == 0, result.stderr
+    log = (tmp_path / "backups/backup.log").read_text()
+    assert "WARN preload" in log and "WARN remote type" in log
+
+
+def test_watchdog_cloud_fallback_is_opt_in(tmp_path):
+    got = []
+
+    class Cloud(BaseHTTPRequestHandler):
+        def do_POST(self):
+            got.append(self.path)
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    cloud = HTTPServer(("127.0.0.1", 0), Cloud)
+    Thread(target=cloud.serve_forever, daemon=True).start()
+    dead = f"http://127.0.0.1:{free_port()}"
+    env = {"BB_HEALTH_URL": dead + "/health", "BB_UNIT": "bb-test-unit-that-does-not-exist",
+           "BB_WATCHDOG_ENV": str(tmp_path / "missing.env"), "BB_WATCHDOG_STATE": str(tmp_path / "s.json"),
+           "BB_BACKUP_DIR": "", "TELEGRAM_BOT_TOKEN": "123:fake", "TELEGRAM_CHAT_ID": "1", "DRY_RUN": "",
+           "TELEGRAM_API": dead, "TELEGRAM_CLOUD_API": f"http://127.0.0.1:{cloud.server_port}"}
+    try:
+        for _ in range(2):
+            run([sys.executable, "-I", str(KIT / "bb-watchdog.py")], env=env)
+    finally:
+        cloud.shutdown()
+    assert got == []  # без TELEGRAM_CLOUD_FALLBACK=1 облако не трогаем: бот после logOut живёт на локальном
+
+
+def test_watchdog_accepts_api_url_with_path_and_rejects_foreign_api_file(tmp_path, health_server):
+    api_file = tmp_path / "api_url"
+    api_file.write_text(health_server.rsplit("/", 1)[0] + "/tg")
+    api_file.chmod(0o666)  # писать может кто угодно — адресу с токеном не доверяем
+    env = {"DRY_RUN": "1", "BB_HEALTH_URL": health_server, "BB_WATCHDOG_ENV": str(tmp_path / "missing.env"),
+           "BB_WATCHDOG_STATE": str(tmp_path / "state.json"), "BB_BACKUP_DIR": "", "TELEGRAM_API_FILE": str(api_file)}
+    result = run([sys.executable, "-I", str(KIT / "bb-watchdog.py")], env=env)
+    assert "TELEGRAM_API_FILE" in result.stderr
+    api_file.chmod(0o600)
+    result = run([sys.executable, "-I", str(KIT / "bb-watchdog.py")], env=env)
+    assert result.stderr == ""  # адрес с путём принят

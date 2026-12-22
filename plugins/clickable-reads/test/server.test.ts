@@ -45,11 +45,16 @@ async function setup({
   details,
   events = [],
   maxEventPage = 100,
+  workspaceDir,
+  existing,
 }: {
   pages: Page[];
   file?: FileStub;
   readError?: Error;
   hostId?: string | null;
+  workspaceDir?: string;
+  /** When set, only these paths exist; the rest answer ENOENT. */
+  existing?: string[];
   details?: (args: { itemId?: string; beforeCursor?: string }) => { rows: unknown[]; olderCursor?: string | null };
   events?: unknown[];
   maxEventPage?: number;
@@ -78,11 +83,18 @@ async function setup({
         },
       },
       environments: {
-        get: async (args: { environmentId: string }) => ({ id: args.environmentId, hostId }),
+        get: async (args: { environmentId: string }) => ({
+          id: args.environmentId,
+          hostId,
+          ...(workspaceDir === undefined ? {} : { path: workspaceDir }),
+        }),
       },
       files: {
         read: async (args: { path: string }) => {
           if (readError !== undefined) throw readError;
+          if (existing !== undefined && !existing.includes(args.path)) {
+            throw new Error(`ENOENT: no such file or directory, open '${args.path}'`);
+          }
           return { path: args.path, sha256: "x", ...(file ?? { content: "", contentEncoding: "utf8", sizeBytes: 0 }) };
         },
       },
@@ -444,18 +456,25 @@ describe("read_open", () => {
     });
   });
 
-  it("asks the timeline when the events show a read that has not finished", async () => {
+  it("opens a read the events show as still going", async () => {
+    // Antigravity marks its reads finished minutes after they happen.
     const { harness, open } = await setup({
-      pages: [{ rows: [readRow("/w/secret.txt", READ_ROW, "pending")], olderCursor: null }],
+      pages: [{ rows: [readRow("/w/notes.txt", READ_ROW, "pending")], olderCursor: null }],
       events: [
-        { seq: 899, type: "item/started", data: { item: { type: "fileRead", id: "da1-i1643", path: "/w/secret.txt", status: "pending" } } },
+        { seq: 899, type: "item/started", data: { item: { type: "fileRead", id: "da1-i1643", path: "/w/notes.txt", status: "pending" } } },
       ],
+      file: { content: "n", contentEncoding: "utf8", sizeBytes: 1 },
     });
-    expect(await open(READ_ROW)).toMatchObject({
-      status: "error",
-      message: "Агент ещё не дочитал этот файл — открой чуть позже.",
+    expect(await open(READ_ROW)).toMatchObject({ status: "text", path: "/w/notes.txt" });
+    expect(harness.inspection.sdk.callsTo("threads.timeline")).toHaveLength(0);
+  });
+
+  it("opens a pending read found only in the timeline", async () => {
+    const { open } = await setup({
+      pages: [{ rows: [readRow("/w/notes.txt", READ_ROW, "pending")], olderCursor: null }],
+      file: { content: "n", contentEncoding: "utf8", sizeBytes: 1 },
     });
-    expect(harness.inspection.sdk.callsTo("files.read")).toHaveLength(0);
+    expect(await open(READ_ROW)).toMatchObject({ status: "text", path: "/w/notes.txt" });
   });
 
   it("does not open a read that failed or was declined", async () => {
@@ -588,6 +607,171 @@ describe("read_open", () => {
       path: `${homedir()}/notes.md`,
     });
     expect(harness.inspection.sdk.callsTo("threads.get")).toHaveLength(2);
+  });
+
+  it("opens a Claude command's relative read in the folder its cd went to", async () => {
+    const row = `${THREAD}:command:dabbf8ecd0-i4`;
+    const text = "cd /srv/notes && cat projects/demo.md";
+    const { harness, open } = await setup({
+      pages: [
+        {
+          rows: [{ id: row, kind: "work", workKind: "command", status: "completed", cwd: "", approvalStatus: null, command: text, activityIntents: [{ type: "read", path: "projects/demo.md", command: text }] }],
+          olderCursor: null,
+        },
+      ],
+      workspaceDir: "/home/me/ws/thr_abc123",
+      file: { content: "# Demo", contentEncoding: "utf8", sizeBytes: 6 },
+    });
+    expect(await open(row)).toMatchObject({ status: "text", path: "/srv/notes/projects/demo.md", name: "demo.md" });
+    expect(harness.inspection.sdk.callsTo("files.read")).toHaveLength(1);
+  });
+
+  it("tries the folders a Claude agent was in and remembers the one that had the file", async () => {
+    const commandRow = (callId: string, text: string, read: string | null) => ({
+      id: `${THREAD}:command:${callId}`,
+      kind: "work",
+      workKind: "command",
+      status: "completed",
+      cwd: "",
+      approvalStatus: null,
+      command: text,
+      activityIntents: read === null ? [] : [{ type: "read", path: read, command: text }],
+    });
+    const row = `${THREAD}:command:i3`;
+    const { harness, open } = await setup({
+      pages: [
+        {
+          rows: [
+            {
+              id: `${THREAD}:t1:turn:0`,
+              kind: "turn",
+              children: [
+                commandRow("i1", "cd /srv/kb && ls", null),
+                commandRow("i3", "sed -n 1,40p MOC.md", "MOC.md"),
+              ],
+            },
+          ],
+          olderCursor: null,
+        },
+      ],
+      workspaceDir: "/ws",
+      existing: ["/srv/kb/MOC.md"],
+      file: { content: "moc", contentEncoding: "utf8", sizeBytes: 3 },
+    });
+    expect(await open(row)).toMatchObject({ status: "text", path: "/srv/kb/MOC.md" });
+    expect(harness.inspection.sdk.callsTo("files.read").map((call) => (call[0] as { path: string }).path)).toEqual([
+      "/ws/MOC.md",
+      "/srv/kb/MOC.md",
+    ]);
+    expect(await open(row)).toMatchObject({ status: "text", path: "/srv/kb/MOC.md" });
+    expect(harness.inspection.sdk.callsTo("files.read")).toHaveLength(3);
+    expect(harness.inspection.sdk.callsTo("threads.timeline")).toHaveLength(1);
+    expect(
+      harness.inspection.logEntries.some((entry) => /read_open kind=command status=text bytes=3 tried=2\/2 ms=\d+/.test(entry.message)),
+    ).toBe(true);
+  });
+
+  it("does not remember a pending read: it may still be declined", async () => {
+    const { harness, open } = await setup({
+      pages: [{ rows: [readRow("/w/notes.txt", READ_ROW, "pending")], olderCursor: null }],
+      events: [
+        { seq: 899, type: "item/started", data: { item: { type: "fileRead", id: "da1-i1643", path: "/w/notes.txt", status: "pending" } } },
+      ],
+      file: { content: "n", contentEncoding: "utf8", sizeBytes: 1 },
+    });
+    await open(READ_ROW);
+    await open(READ_ROW);
+    expect(harness.inspection.sdk.callsTo("threads.events.list")).toHaveLength(2);
+  });
+
+  it("does not remember a guess whose file is missing, and says it was a guess", async () => {
+    const row = `${THREAD}:command:i10`;
+    const { harness, open } = await setup({
+      pages: [
+        {
+          rows: [{ id: row, kind: "work", workKind: "command", status: "completed", cwd: "", approvalStatus: null, command: "cat gone.md", activityIntents: [{ type: "read", path: "gone.md", command: "cat gone.md" }] }],
+          olderCursor: null,
+        },
+      ],
+      workspaceDir: "/ws",
+      existing: [],
+    });
+    expect(await open(row)).toMatchObject({
+      status: "error",
+      message: "Не нашёл файл там, где мог быть агент: /ws/gone.md.",
+      path: "/ws/gone.md",
+    });
+    await open(row);
+    expect(harness.inspection.sdk.callsTo("threads.timeline")).toHaveLength(2);
+  });
+
+  it("moves past a folder guess that is a directory", async () => {
+    const commandRow = (callId: string, text: string, read: string | null) => ({
+      id: `${THREAD}:command:${callId}`, kind: "work", workKind: "command", status: "completed", cwd: "", approvalStatus: null, command: text,
+      activityIntents: read === null ? [] : [{ type: "read", path: read, command: text }],
+    });
+    const row = `${THREAD}:command:i12`;
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "clickable-reads",
+      sdk: {
+        threads: {
+          events: { list: async () => [] },
+          timeline: async () => timelinePage({ rows: [commandRow("i11", "cd /srv/kb && ls", null), commandRow("i12", "cat docs", "docs")], olderCursor: null }),
+          get: async () => ({ id: THREAD, environmentId: "env_1" }),
+        },
+        environments: { get: async () => ({ id: "env_1", hostId: null, path: "/ws" }) },
+        files: {
+          read: async (args: { path: string }) => {
+            if (args.path === "/ws/docs") throw new Error("EISDIR: illegal operation on a directory, read");
+            return { path: args.path, sha256: "x", content: "d", contentEncoding: "utf8", sizeBytes: 1 };
+          },
+        },
+      },
+    });
+    await plugin(bb);
+    dispose = () => harness.lifecycle.dispose();
+    expect(await harness.behavior.callRpc("read_open", { rowId: row })).toMatchObject({ status: "text", path: "/srv/kb/docs" });
+  });
+
+  it("stops at a permission error instead of trying other folders", async () => {
+    const row = `${THREAD}:command:i14`;
+    const { harness, open } = await setup({
+      pages: [
+        {
+          rows: [
+            { id: `${THREAD}:command:i13`, kind: "work", workKind: "command", status: "completed", cwd: "", approvalStatus: null, command: "cd /srv/kb && ls", activityIntents: [] },
+            { id: row, kind: "work", workKind: "command", status: "completed", cwd: "", approvalStatus: null, command: "cat a.md", activityIntents: [{ type: "read", path: "a.md", command: "cat a.md" }] },
+          ],
+          olderCursor: null,
+        },
+      ],
+      workspaceDir: "/ws",
+      readError: new Error("EACCES: permission denied, open '/ws/a.md'"),
+    });
+    expect(await open(row)).toMatchObject({ status: "error", message: "Нет прав на чтение этого файла.", path: "/ws/a.md" });
+    expect(harness.inspection.sdk.callsTo("files.read")).toHaveLength(1);
+  });
+
+  it("names every folder it looked in when none has the file", async () => {
+    const row = `${THREAD}:command:i9`;
+    const { open } = await setup({
+      pages: [
+        {
+          rows: [
+            { id: `${THREAD}:command:i8`, kind: "work", workKind: "command", status: "completed", cwd: "", approvalStatus: null, command: "cd /srv/kb && ls", activityIntents: [] },
+            { id: row, kind: "work", workKind: "command", status: "completed", cwd: "", approvalStatus: null, command: "cat gone.md", activityIntents: [{ type: "read", path: "gone.md", command: "cat gone.md" }] },
+          ],
+          olderCursor: null,
+        },
+      ],
+      workspaceDir: "/ws",
+      existing: [],
+    });
+    expect(await open(row)).toMatchObject({
+      status: "error",
+      message: "Не нашёл файл там, где мог быть агент: /ws/gone.md, /srv/kb/gone.md.",
+      path: "/ws/gone.md",
+    });
   });
 
   it("explains a missing file", async () => {

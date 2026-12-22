@@ -1,0 +1,9 @@
+[Unit]
+Description=Nightly copy to the standby node, after the nightly bb backup
+
+[Timer]
+OnCalendar=*-*-* 03:00:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target

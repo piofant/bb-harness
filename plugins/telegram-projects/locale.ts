@@ -264,6 +264,13 @@ export const english: Record<string, string> = {
   работает: "running",
   "\nСрок: ": "\nDue: ",
   "\nСрок снят": "\nDue date removed",
+  "⚠️ Файл «": "⚠️ The file «",
+  "⏬ Скачиваю большой файл «": "⏬ Downloading the big file «",
+  ") — это может занять несколько минут.": ") — this may take a few minutes.",
+  "» не успел скачаться — сообщение не отправлено. Пришли его ещё раз или ссылкой.":
+    "» did not finish downloading — the message was not sent. Send it again or as a link.",
+  "📎 Файл больше лимита вложений BB (35 МБ) — сохранён на сервере: ":
+    "📎 The file is over BB's attachment limit (35 MB) — saved on the server: ",
 };
 Object.assign(english, {
   "🖥 Сервер": "🖥 Server",

@@ -12,9 +12,10 @@ import { hostContract, MAX_CLIPBOARD_PNG_BASE64 } from "./contract";
 import { MAX_ROW_ID_LENGTH, parseReadRowId } from "./lib/read-rows";
 import {
   describeReadError,
+  earlierCommandRows,
+  isNotThereError,
   isSizeLimitError,
   fileReadTarget,
-  isHomeRelativeRead,
   fileViewFor,
   findCollapsedDelegation,
   findRowById,
@@ -93,8 +94,22 @@ export const rpcContract = defineRpcContract({
   },
 });
 
+interface Found {
+  row: TimelineRowLike;
+  /** The rows loaded with it: a timeline page or a subagent's rows. */
+  scope: readonly TimelineRowLike[];
+}
+
+interface ThreadPlace {
+  hostId: string | null;
+  workspaceDir: string | null;
+}
+
 type Located =
-  | { kind: "path"; path: string; hostId: string | null }
+  // Candidate files, most likely first; the first one that exists opens.
+  // `guessed`: the plugin worked out the folder, so the answer is remembered
+  // only once a file turns up there.
+  | { kind: "path"; paths: string[]; hostId: string | null; guessed: boolean }
   | { kind: "error"; message: string }
   | { kind: "not-read" };
 
@@ -123,11 +138,15 @@ export default function plugin(bb: BbPluginApi) {
     }
   }
 
-  /** Walks the timeline from the newest page back; recent rows are found first. */
+  /**
+   * Walks the timeline from the newest page back; recent rows are found
+   * first. Also returns the rows loaded with it, for the agent's earlier
+   * commands.
+   */
   async function findTimelineRow(
     threadId: string,
     rowId: string,
-  ): Promise<TimelineRowLike | null> {
+  ): Promise<Found | null> {
     let cursor: { anchorId: string; anchorSeq: number } | null = null;
     for (let page = 0; page < MAX_TIMELINE_PAGES; page += 1) {
       const response = await bb.sdk.threads.timeline({
@@ -142,12 +161,12 @@ export default function plugin(bb: BbPluginApi) {
               beforeAnchorSeq: String(cursor.anchorSeq),
             }),
       });
-      const row = await findInRows(
+      const found = await findInRows(
         threadId,
         response.rows as readonly TimelineRowLike[],
         rowId,
       );
-      if (row !== null) return row;
+      if (found !== null) return found;
       cursor = response.timelinePage.olderCursor;
       if (cursor === null) return null;
     }
@@ -159,11 +178,11 @@ export default function plugin(bb: BbPluginApi) {
     threadId: string,
     rows: readonly TimelineRowLike[],
     rowId: string,
-  ): Promise<TimelineRowLike | null> {
+  ): Promise<Found | null> {
     let scope = rows;
     for (let depth = 0; ; depth += 1) {
       const row = findRowById(scope, rowId);
-      if (row !== null) return row;
+      if (row !== null) return { row, scope };
       if (depth === MAX_DELEGATION_DEPTH) return null;
       const delegation = findCollapsedDelegation(scope, rowId);
       if (delegation === null) return null;
@@ -278,14 +297,20 @@ export default function plugin(bb: BbPluginApi) {
     return primaryHostId === hostId ? homedir() : null;
   }
 
-  /** The machine the thread's environment lives on; null means the server's own. */
-  async function hostForThread(threadId: string): Promise<string | null> {
+  /**
+   * The machine the thread's environment lives on (null means the server's
+   * own) and its workspace folder, where the agent's shell starts.
+   */
+  async function placeOfThread(threadId: string): Promise<ThreadPlace> {
     const thread = await bb.sdk.threads.get({ threadId });
-    if (thread.environmentId === null) return null;
+    if (thread.environmentId === null) return { hostId: null, workspaceDir: null };
     const environment = await bb.sdk.environments.get({
       environmentId: thread.environmentId,
     });
-    return environment.hostId;
+    return {
+      hostId: environment.hostId,
+      workspaceDir: environment.path || null,
+    };
   }
 
   async function locate(
@@ -296,47 +321,69 @@ export default function plugin(bb: BbPluginApi) {
   ): Promise<Located> {
     const cached = located.get(rowId);
     if (cached !== undefined) return cached;
-    let hostId: string | null | undefined;
-    const threadHost = async () => {
-      if (hostId === undefined) hostId = await hostForThread(threadId);
-      return hostId;
+    let place: ThreadPlace | undefined;
+    const threadPlace = async () => {
+      if (place === undefined) place = await placeOfThread(threadId);
+      return place;
     };
     let target: ReadTarget | null = null;
+    // Only a finished read is remembered: a pending one may still be declined.
+    let finished = true;
     if (kind === "file-read") {
       try {
-        // Only a finished read takes the fast path; any other state is
-        // settled by bb's own timeline row (interrupted turns, late events).
+        // A read the events show as finished or still going opens straight
+        // away; a failed one is settled by bb's own timeline row.
         const item = await findFileReadItem(threadId, callId);
-        if (item?.status === "completed") target = fileReadTarget(item.path, item.status);
+        if (item !== undefined) {
+          const fromEvents = fileReadTarget(item.path, item.status);
+          if (fromEvents.kind === "path") {
+            target = fromEvents;
+            finished = item.status === "completed";
+          }
+        }
       } catch (error) {
         bb.log.warn(`read_open events lookup failed, using the timeline: ${errorMessage(error)}`);
       }
     }
     if (target === null) {
       // Shell reads need bb's parsed command; only the timeline has it.
-      const row = await findTimelineRow(threadId, rowId);
-      if (row === null) {
+      const found = await findTimelineRow(threadId, rowId);
+      if (found === null) {
         return { kind: "error", message: "Не нашёл эту строку в ленте треда." };
       }
-      const hostHome = isHomeRelativeRead(row) ? await serverHomeFor(await threadHost()) : null;
-      target = readTargetForRow(row, hostHome);
+      if (found.row.workKind === "command") {
+        const { hostId, workspaceDir } = await threadPlace();
+        target = readTargetForRow(found.row, {
+          hostHome: await serverHomeFor(hostId),
+          workspaceDir,
+          earlierRows: earlierCommandRows(found.scope, rowId),
+        });
+      } else {
+        target = readTargetForRow(found.row);
+        finished = found.row.status === "completed";
+      }
     }
     if (target.kind !== "path") return target;
     const result = {
       kind: "path" as const,
-      path: target.path,
-      hostId: await threadHost(),
+      paths: [target.path, ...(target.alternatives ?? [])],
+      hostId: (await threadPlace()).hostId,
+      guessed: target.guessed === true,
     };
-    remember(rowId, result);
+    if (finished && !result.guessed) remember(rowId, result);
     return result;
   }
 
   async function openRow(rowId: string): Promise<ReadOpenResult> {
     const startedAt = Date.now();
     const parsed = parseReadRowId(rowId);
+    // Guessed folders: how many were tried and how many there were.
+    let tried = 0;
+    let candidates = 0;
     const finish = (result: ReadOpenResult): ReadOpenResult => {
       const bytes = "sizeBytes" in result ? result.sizeBytes : 0;
-      const line = `read_open kind=${parsed?.kind ?? "unknown"} status=${result.status} bytes=${bytes} ms=${Date.now() - startedAt}`;
+      const guesses = candidates > 1 ? ` tried=${tried}/${candidates}` : "";
+      const line = `read_open kind=${parsed?.kind ?? "unknown"} status=${result.status} bytes=${bytes}${guesses} ms=${Date.now() - startedAt}`;
       if (result.status === "error") bb.log.warn(`${line} error=${result.message}`);
       else bb.log.info(line);
       return result;
@@ -377,31 +424,47 @@ export default function plugin(bb: BbPluginApi) {
       });
     }
 
-    const name = pathPosix.basename(target.path) || target.path;
-    let file: Awaited<ReturnType<typeof bb.sdk.files.read>>;
-    try {
-      file = await bb.sdk.files.read({
-        path: target.path,
-        ...(target.hostId === null ? {} : { hostId: target.hostId }),
-      });
-    } catch (error) {
-      return finish({
-        status: "error",
-        message: describeReadError(error),
-        name,
-        path: target.path,
-        hostId: target.hostId,
-        canOpenInPanel: target.hostId !== null && isSizeLimitError(error),
-      });
+    const { paths, hostId, guessed } = target;
+    candidates = paths.length;
+    let file: Awaited<ReturnType<typeof bb.sdk.files.read>> | undefined;
+    let filePath = paths[0]!;
+    for (let index = 0; file === undefined; index += 1) {
+      filePath = paths[index]!;
+      tried = index + 1;
+      try {
+        file = await bb.sdk.files.read({
+          path: filePath,
+          ...(hostId === null ? {} : { hostId }),
+        });
+      } catch (error) {
+        const notThere = guessed && isNotThereError(error);
+        // Not there: try the next folder the agent may have been in.
+        if (notThere && index < paths.length - 1) continue;
+        const first = paths[0]!;
+        return finish({
+          status: "error",
+          message: notThere
+            ? `Не нашёл файл там, где мог быть агент: ${paths.join(", ")}.`
+            : describeReadError(error),
+          name: pathPosix.basename(notThere ? first : filePath) || filePath,
+          path: notThere ? first : filePath,
+          hostId,
+          canOpenInPanel: hostId !== null && isSizeLimitError(error),
+        });
+      }
+    }
+    if (guessed) {
+      remember(rowId, { kind: "path", paths: [filePath], hostId, guessed: false });
     }
 
+    const name = pathPosix.basename(filePath) || filePath;
     const common = {
       name,
-      path: target.path,
-      hostId: target.hostId,
+      path: filePath,
+      hostId,
       sizeBytes: file.sizeBytes,
     };
-    const view = fileViewFor(target.path, file.mimeType, file.contentEncoding);
+    const view = fileViewFor(filePath, file.mimeType, file.contentEncoding);
     if (view.kind === "image") {
       const dataBase64 =
         file.contentEncoding === "base64"

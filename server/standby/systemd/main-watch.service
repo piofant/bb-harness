@@ -1,0 +1,11 @@
+# На запасном: внешний сторож основного (main_watch.py). Настройки — /etc/bb/main-watch.env.
+[Unit]
+Description=External watchdog of the main bb server (runs on the standby node)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/lib/bb-server/standby/main_watch.py
+TimeoutStartSec=120
+Nice=5

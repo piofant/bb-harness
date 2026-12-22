@@ -7,6 +7,7 @@ PathChanged=%h/.codex/config.toml
 PathChanged=%h/.codex/hooks.json
 PathChanged=%h/.agents/harness/main_skills.json
 PathChanged=%h/.agents/harness/gemini_skill_descriptions.json
+PathChanged=%h/.agents/harness/gemini_skill_notes.json
 Unit=harness-sync.service
 
 [Install]

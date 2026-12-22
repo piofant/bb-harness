@@ -68,17 +68,17 @@ const hooksConfig = (...tags) => (hook) => ({
 test("appends UserPromptSubmit hook context to the prompt, without bb's instructions in the hook input", async () => {
   const ctx = await setup(hooksConfig("kb-hint", "second"));
   const prompt = [
-    { type: "text", text: BB_INSTRUCTIONS + "как выкатывать nanobot?" },
+    { type: "text", text: BB_INSTRUCTIONS + "как выкатывать сервис?" },
     { type: "resource_link", uri: "file:///tmp/x.png", name: "x.png" },
   ];
   const r = await sendPrompt(ctx, prompt);
   assert.equal(r.code, 0, r.stderr);
   assert.deepEqual(r.received.prompt, [
     ...prompt,
-    { type: "text", text: '<hook_context source="UserPromptSubmit">\nkb-hint: как выкатывать nanobot? | thr_test123\n\nsecond: как выкатывать nanobot? | thr_test123\n</hook_context>' },
+    { type: "text", text: '<hook_context source="UserPromptSubmit">\nkb-hint: как выкатывать сервис? | thr_test123\n\nsecond: как выкатывать сервис? | thr_test123\n</hook_context>' },
   ]);
   const inputs = (await readFile(ctx.hookLog, "utf8")).trim().split("\n").map((l) => JSON.parse(l));
-  assert.deepEqual(inputs[0], { hook_event_name: "UserPromptSubmit", prompt: "как выкатывать nanobot?", session_id: "thr_test123", cwd: process.cwd() });
+  assert.deepEqual(inputs[0], { hook_event_name: "UserPromptSubmit", prompt: "как выкатывать сервис?", session_id: "thr_test123", cwd: process.cwd() });
   assert.deepEqual(r.response.result, { stopReason: "end_turn" });
 });
 

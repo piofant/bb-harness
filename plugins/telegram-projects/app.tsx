@@ -1372,6 +1372,18 @@ function GeneralTab(props: {
           }
         />
       </label>
+      <label className="block font-medium">
+        {t("Доп. пользователи", "Extra users")}
+        <input
+          className="tg-input block w-full mt-2"
+          value={form.extraUsers ?? ""}
+          placeholder={t(
+            "Telegram id через запятую — твои другие аккаунты. Только для «Один чат»",
+            "Telegram ids, comma-separated — your other accounts. «One chat» only",
+          )}
+          onChange={(e) => setForm({ ...form, extraUsers: e.target.value })}
+        />
+      </label>
       <details className="tg-inner">
         <summary className="cursor-pointer font-medium">
           {t("Дополнительно", "Advanced")}

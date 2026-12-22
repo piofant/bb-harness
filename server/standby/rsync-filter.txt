@@ -1,0 +1,38 @@
+# Что не копировать на запасной сервер (правила rsync, первое совпадение выигрывает).
+# Пример для домашней папки root и /etc — допиши свои большие и необязательные папки.
+# Программы (bb-runtime, Claude Code, Codex, окружения Python, node_modules) копируем: с ними запасной
+# оживает без переустановки, если там та же ОС. Живые базы SQLite копируются снимками: правила для них
+# standby-sync.sh генерирует сам (sqlite_snap.py → snap.filter) и подключает раньше этого файла.
+
+# кэши и мусор
+- __pycache__/
+- .pytest_cache/
+- .mypy_cache/
+- *.pyc
+- .cache/
+- /root/.npm/
+- /root/.vscode-server/
+
+# временные файлы bb (служебную папку копирования standby-sync.sh исключает сам)
+- /root/.bb/bb-pre-*.db
+- /root/.bb/import-sources/
+- /root/.bb/install-cache/
+- /root/.bb/logs/
+- /root/.bb/plugins/cache/
+
+# истории агентов: свежие за STANDBY_HIST_DAYS дней standby-sync.sh возвращает сам правилами snap.keep
+# (они идут раньше этого файла); старое есть в ночной копии bb
+- /root/.claude/projects/**.jsonl
+- /root/.codex/sessions/**.jsonl
+- /root/.codex/archived_sessions/**.jsonl
+
+# ночные копии bb: последнюю standby-sync.sh возвращает сам, остальные на запасном не нужны
+- /root/bb-backups/bb-*.tgz
+
+# /etc: то, что на запасном своё
+- /etc/hostname
+- /etc/hosts
+- /etc/machine-id
+- /etc/fstab
+- /etc/netplan/
+- /etc/ssh/ssh_host_*

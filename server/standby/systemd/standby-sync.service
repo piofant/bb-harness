@@ -1,0 +1,12 @@
+# На основном: ночная копия на запасной (standby-sync.sh). Настройки — /etc/bb/standby.env.
+[Unit]
+Description=Nightly copy of the bb server to the standby node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/bin/bash /usr/local/lib/bb-server/standby/standby-sync.sh
+# до 4 ч ждёт прошлое копирование, до 4 ч — STANDBY_WAIT_UNIT, плюс само копирование
+TimeoutStartSec=10h

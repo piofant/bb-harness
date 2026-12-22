@@ -27,6 +27,51 @@ const mimeOf = (value: unknown, max: number) =>
     ? value.toLowerCase()
     : undefined;
 const count = (value: unknown) => Math.max(0, Number(value) || 0);
+const nameOf = (u: any) =>
+  typeof u === "object" && u
+    ? [u.first_name, u.last_name].filter((x) => typeof x === "string" && x).join(" ") ||
+      (typeof u.username === "string" ? "@" + u.username : "")
+    : "";
+const clean = (s: unknown) =>
+  (typeof s === "string" ? s : "")
+    // Control and bidi characters could disguise the header: «↪ от <name>» stays one plain line.
+    .replace(/[\u0000-\u001f\u007f\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]+/g, " ")
+    .trim()
+    .slice(0, 200);
+/** Who wrote a forwarded message first, and when: Bot API's forward_origin, or the older forward_* fields. */
+export function forwardOf(m: any): { from: string; date: number } | undefined {
+  const o = m?.forward_origin;
+  let from = "";
+  let date = 0;
+  if (o && typeof o === "object") {
+    date = count(o.date);
+    from =
+      o.type === "user"
+        ? nameOf(o.sender_user)
+        : o.type === "hidden_user"
+          ? clean(o.sender_user_name)
+          : o.type === "chat"
+            ? clean(o.sender_chat?.title)
+            : o.type === "channel"
+              ? clean(o.chat?.title) + (o.author_signature ? " (" + clean(o.author_signature) + ")" : "")
+              : "";
+  } else if (m?.forward_date || m?.forward_from || m?.forward_sender_name || m?.forward_from_chat) {
+    date = count(m.forward_date);
+    from = m.forward_from
+      ? nameOf(m.forward_from)
+      : clean(m.forward_sender_name) || clean(m.forward_from_chat?.title);
+  } else return;
+  return { from: clean(from) || "скрытый отправитель", date };
+}
+/** A forwarded message without words or a file still has a place in the batch: what it was. */
+function forwardedThing(m: any): string | undefined {
+  if (m?.sticker) return "(стикер" + (typeof m.sticker.emoji === "string" ? " " + m.sticker.emoji : "") + ")";
+  if (m?.poll) return "(опрос: " + clean(m.poll.question) + ")";
+  if (m?.location) return "(геопозиция)";
+  if (m?.contact) return "(контакт: " + nameOf(m.contact) + ")";
+  if (m?.dice) return "(кубик)";
+  return undefined;
+}
 /** The file a message carries: a photo (its largest size), a document, an audio, a video or a video note. Voice stays voice. */
 export function attachmentOf(m: any): Attachment | undefined {
   const photo = Array.isArray(m?.photo) ? m.photo[m.photo.length - 1] : undefined;
@@ -88,6 +133,8 @@ export function routeUpdate(
   owner: number | undefined,
   pairCode?: string,
   single = false,
+  /** The owner's other accounts (one-chat layout only): the same conversation, answered in their own chat. */
+  extra: readonly number[] = [],
 ): Ingress {
   const cq = u?.callback_query;
   const m = cq ? cq.message : u?.message;
@@ -102,12 +149,16 @@ export function routeUpdate(
       : { kind: "ignore", callbackId };
   }
   // A stranger chat gets one sentence (the server says it once per person), never the conversation.
-  if (from.id !== owner) return cq ? { kind: "ignore", callbackId } : { kind: "stranger", chatId: m.chat.id };
+  const trusted = from.id === owner || (single && extra.includes(from.id));
+  if (!trusted) return cq ? { kind: "ignore", callbackId } : { kind: "stranger", chatId: m.chat.id };
   const callback: string | undefined = cq?.data;
   if (callback && !callback.startsWith("bb:") && !callback.startsWith("ph:"))
     return { kind: "ignore", callbackId };
+  // Lane Pilot phases answer to the owner alone.
+  if (callback?.startsWith("ph:") && from.id !== owner) return { kind: "ignore", callbackId };
   // A file goes to BB as an attachment; its caption is the message's words.
   const file = callback ? undefined : attachmentOf(m);
+  const forward = callback ? undefined : forwardOf(m);
   const text: string | undefined =
     typeof m.text === "string"
       ? m.text
@@ -115,10 +166,12 @@ export function routeUpdate(
         ? m.caption
         : m.forum_topic_created && !single
           ? "/project"
-          : undefined;
+          : forward && !file && !m.voice
+            ? forwardedThing(m)
+            : undefined;
   // One chat without topics: everything is topic 0, whatever thread Telegram reports.
   const topicId = single ? 0 : (m.message_thread_id ?? 0);
-  if (!callback && !file && text?.match(/^\/tasks(?:@\w+)?(?:\s|$)/))
+  if (!callback && !file && !forward && text?.match(/^\/tasks(?:@\w+)?(?:\s|$)/))
     return { kind: "tasks", topicId };
   // Not text: a sticker, a location, a contact — a polite refusal instead of silence.
   if (!callback && !text && !m.voice && !file)
@@ -130,11 +183,12 @@ export function routeUpdate(
     input: {
       updateId: u.update_id,
       ownerId: owner,
-      chatId: owner,
+      chatId: from.id,
       topicId,
       messageId: m.message_id,
       text: callback ? undefined : text?.slice(0, 16000),
       callback,
+      // Message ids belong to their chat: the bridge maps an extra user's reply through its own aliases.
       replyTo: m.reply_to_message?.message_id,
       voice: v
         ? {
@@ -144,6 +198,8 @@ export function routeUpdate(
             duration: count(v.duration),
           }
         : undefined,
+      // A forward keeps its author and time: a batch of them reads as the conversation it came from.
+      ...(forward ? { forward } : {}),
       // An album comes as one update per file with a shared media group: the bridge sends it as one message.
       ...(file
         ? {

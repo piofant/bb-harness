@@ -1,8 +1,14 @@
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { rpcContract } from './contract.js';
 import { createCoordinator } from './src/coordinator.js';
+import { autoEnrollAllowed } from './src/policy.js';
 export default function plugin(bb:BbPluginApi){
-  const c=createCoordinator(bb),view=c.store.publicChat;
+  const settings = bb.settings.define({
+    autoEnrollClaude: {type:'boolean', label:'Автопереход во всех видимых чатах Claude', default:false},
+    autoEnrollAntigravity: {type:'boolean', label:'Автопереход в Codex, когда у Gemini (Antigravity) кончилась квота', default:false},
+  });
+  const c=createCoordinator(bb, async thread => autoEnrollAllowed(await settings.get(), thread));
+  const view=c.store.publicChat;
   bb.rpc.register(rpcContract,{
     list:()=>({chats:c.store.list().map(view)}),
     get:({threadId})=>{const r=c.store.get(threadId);return r?view(r):null;},

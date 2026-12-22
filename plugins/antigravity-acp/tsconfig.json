@@ -21,6 +21,9 @@
     "model-utils.ts",
     "contract.ts",
     "install.ts",
-    "tests/**/*.ts"
+    "tests/**/*.ts",
+    "steer-queue.ts",
+    "steer-hook-script.ts",
+    "steer-bridge.ts"
   ]
 }

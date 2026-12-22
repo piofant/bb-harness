@@ -1,0 +1,61 @@
+{
+  "name": "bb-plugin-quiet",
+  "version": "0.1.0",
+  "type": "module",
+  "keywords": [
+    "bb-plugin"
+  ],
+  "engines": {
+    "bb": ">=0.51",
+    "bbPluginSdk": ">=0.6.255"
+  },
+  "bb": {
+    "name": "Тихие треды",
+    "description": "Рабочие треды скрыты, пока работают, и появляются, когда спрашивают, падают или заканчивают. Раздел «Внимание».",
+    "branding": {
+      "icon": "Bell"
+    },
+    "server": "./server.ts",
+    "app": "./app.tsx"
+  },
+  "dependencies": {
+    "@radix-ui/react-checkbox": "^1.4.2",
+    "@radix-ui/react-slot": "^1.5.1",
+    "zod": "^4.6.5"
+  },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.255",
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "better-sqlite3": "^13.0.3",
+    "cron-parser": "^5.5.0",
+    "hono": "^4.11.9",
+    "typescript": "^5.7.0",
+    "@pierre/diffs": "~1.7.2",
+    "@radix-ui/react-alert-dialog": "^1.2.2",
+    "@radix-ui/react-context-menu": "^2.4.2",
+    "@radix-ui/react-dialog": "^1.3.2",
+    "@radix-ui/react-dropdown-menu": "^2.2.2",
+    "@radix-ui/react-hover-card": "^1.2.2",
+    "@radix-ui/react-menubar": "^1.2.2",
+    "@radix-ui/react-navigation-menu": "^1.4.2",
+    "@radix-ui/react-popover": "^1.3.2",
+    "@radix-ui/react-select": "^2.4.2",
+    "@radix-ui/react-tooltip": "^1.4.2",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
+    "sonner": "^2.0.8",
+    "tailwind-merge": "^3.7.3",
+    "vaul": "^1.1.2",
+    "vitest": "3.2.7"
+  },
+  "description": "Quiet worker threads: hidden while working, shown when they need you.",
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "build": "bb plugin build"
+  },
+  "license": "MIT"
+}

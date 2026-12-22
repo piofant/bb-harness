@@ -1,6 +1,7 @@
 import { agencyIntegration, agencyDeliverySchema, agencyCapabilitySchema, agencyReceiptSchema } from "./agency-integration";
 import { translate } from "./locale";
 import {
+  parseExtraUsers,
   preferencesSchema,
   diagnosisSchema,
   diagnose,
@@ -25,6 +26,9 @@ import {
 import { makeChatControlPublisher, writeJsonAtomic } from "./json-file";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
+import { homedir } from "node:os";
+/** Files too big for BB attachments land here by default, one folder a day. */
+const DEFAULT_INBOX = join(homedir(), "bb-inbox");
 import { randomInt } from "node:crypto";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
@@ -37,6 +41,13 @@ import {
   telegram,
   transcribeTelegramVoice,
   downloadTelegramFile,
+  sendTelegramDocument,
+  saveTelegramFile,
+  setBotApi,
+  botApiUrl,
+  botApiLocal,
+  botFileLimit,
+  CLOUD_BOT_API,
   checkBot,
   readEnvToken,
   lanePilotReader,
@@ -190,6 +201,11 @@ export default async function plugin(bb: BbPluginApi) {
       label: "Один чат: всё из Telegram — в один закреплённый чат BB",
       default: false,
     },
+    extraUsers: {
+      type: "string",
+      label: "Доп. пользователи (tg id через запятую; только для «Один чат»)",
+      default: "",
+    },
     richReplies: {
       type: "boolean",
       label: "Rich Messages для ответов BB",
@@ -278,7 +294,27 @@ export default async function plugin(bb: BbPluginApi) {
       label: "Звук при проверке и ошибках",
       default: true,
     },
+    botApiUrl: {
+      type: "string",
+      label: "Адрес Bot API: облако https://api.telegram.org или локальный сервер (http://127.0.0.1:8081) — меняй командой bb telegram-projects bot-api",
+      default: CLOUD_BOT_API,
+    },
+    botApiFilesDir: {
+      type: "string",
+      label: "Папка файлов локального Bot API сервера (--local)",
+      default: "/var/lib/telegram-bot-api",
+    },
+    inboxDir: {
+      type: "string",
+      label: "Куда класть файлы больше 35 МБ (агент получает путь); внутри — папка на каждый день",
+      default: DEFAULT_INBOX,
+    },
   });
+  // Every Telegram call goes through the Bot API the settings name: the cloud or a local server.
+  const applyBotApi = (c: { botApiUrl?: unknown; botApiFilesDir?: unknown }) =>
+    setBotApi(String(c.botApiUrl ?? ""), String(c.botApiFilesDir ?? ""));
+  applyBotApi(await settings.get());
+  settings.onChange((next) => applyBotApi(next));
   const db = bb.storage.database();
   bb.storage.migrate(db, [
     "CREATE TABLE state (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
@@ -403,6 +439,8 @@ export default async function plugin(bb: BbPluginApi) {
   }
   // Owner and bot are learned at runtime: pairing sets the owner, the first getMe the bot.
   const ownerId = () => store.get<number>("owner:id");
+  /** The owner's other Telegram accounts (setting «extraUsers»), re-read with the settings. */
+  let extraUsers: number[] = [];
   const botId = () => store.get<number>("bot:id");
   /** The pairing code: 8 characters a person can type, alive 10 minutes; a stale one is replaced. */
   const PAIR_TTL_MS = 10 * 60_000;
@@ -1058,11 +1096,12 @@ export default async function plugin(bb: BbPluginApi) {
         token?.trim() || (await botToken().catch(() => "")),
         fetch,
         botId(),
+        botApiUrl(),
       );
     },
     saveToken: async ({ token }) => {
       const clean = token.trim();
-      const result = await diagnose(clean, fetch, botId());
+      const result = await diagnose(clean, fetch, botId(), botApiUrl());
       if (result.valid && result.sameBot && !result.error && !result.webhook) {
         await settings.experimental_set({ botToken: clean });
       }
@@ -1157,6 +1196,23 @@ export default async function plugin(bb: BbPluginApi) {
         usage: "bb telegram-projects chat-pin <thread-id>",
       },
       {
+        name: "bot-api",
+        summary:
+          "Bot API: status, or move the bot to a local telegram-bot-api server (files up to 2000 MB) or back to the cloud",
+        usage: "bb telegram-projects bot-api [status|local|cloud]",
+      },
+      {
+        name: "send-file",
+        summary: "Send a local file to the owner's Telegram chat as a document",
+        usage: "bb telegram-projects send-file <absolute-path> [--caption <text>]",
+      },
+      {
+        name: "file-selftest",
+        summary:
+          "Bot sends itself a generated file silently (deleted at once), then fetches it the way an incoming file goes and saves it to the inbox",
+        usage: "bb telegram-projects file-selftest <megabytes>",
+      },
+      {
         name: "chat-status",
         summary: "Chat bridge status",
         usage: "bb telegram-projects chat-status --json",
@@ -1191,6 +1247,17 @@ export default async function plugin(bb: BbPluginApi) {
     ],
     async run(argv) {
       const [cmd, key, id] = argv.filter((x) => x !== "--json");
+      if (cmd === "send-file") {
+        const args = argv.slice(argv.indexOf("send-file") + 1);
+        const captionIndex = args.indexOf("--caption", 1);
+        const caption = captionIndex < 0 ? undefined : args[captionIndex + 1];
+        try {
+          const sent = await sendTelegramDocument(botToken, ownerId() ?? 0, args[0] ?? "", caption, lifetime.signal);
+          return { exitCode: 0, stdout: JSON.stringify(sent) };
+        } catch (e) {
+          return { exitCode: 1, stderr: e instanceof Error ? e.message : "send_failed: error" };
+        }
+      }
       if (cmd === "chat-forget") {
         const topicId = Number(key);
         if (!bridge || !Number.isSafeInteger(topicId) || topicId < 0)
@@ -1209,6 +1276,119 @@ export default async function plugin(bb: BbPluginApi) {
         } catch (e) {
           const code = safeError(e);
           return { exitCode: 1, stderr: code === "sync_failed" ? "chat_pin_failed" : code };
+        }
+      }
+      if (cmd === "bot-api") {
+        const LOCAL = "http://127.0.0.1:8081";
+        const from = botApiUrl();
+        const state = () => ({
+          url: botApiUrl(),
+          local: botApiLocal(),
+          fileLimitMb: Math.round(botFileLimit() / 1048576),
+        });
+        if (!key || key === "status") return { exitCode: 0, stdout: JSON.stringify(state()) };
+        const to = key === "local" ? LOCAL : key === "cloud" ? CLOUD_BOT_API : null;
+        if (!to) return { exitCode: 1, stderr: "Use bot-api status, local or cloud" };
+        // Already there: the update offset starts over (updates are deduplicated by id), the rest stays.
+        if (to === from) {
+          store.del("ingress:offset");
+          return { exitCode: 0, stdout: JSON.stringify({ ...state(), changed: false, offsetReset: true }) };
+        }
+        const secret = await botToken().catch(() => "");
+        if (!secret) return { exitCode: 1, stderr: "bot_token_missing" };
+        // The token never leaves this process: only ok flags and Telegram's descriptions are printed.
+        const call = async (base: string, method: string) => {
+          try {
+            const r = await fetch(`${base}/bot${secret}/${method}`, {
+              method: "POST",
+              signal: AbortSignal.timeout(20_000),
+            });
+            const d = (await r.json()) as { ok?: boolean; description?: string };
+            return { ok: d.ok === true, description: String(d.description ?? "").replaceAll(secret, "…") };
+          } catch {
+            return { ok: false, description: "unreachable" };
+          }
+        };
+        // A local server must answer before the bot leaves the cloud.
+        if (to !== CLOUD_BOT_API) {
+          const alive = await fetch(to + "/", { signal: AbortSignal.timeout(5_000) }).then(() => true, () => false);
+          if (!alive) return { exitCode: 1, stderr: "local_bot_api_unreachable: systemctl status telegram-bot-api" };
+        }
+        // Telegram serves a bot from one place: it logs out where it was, then works where it goes.
+        const out = await call(from, "logOut");
+        if (!out.ok && from === CLOUD_BOT_API)
+          return { exitCode: 1, stderr: "cloud_logout_failed: " + out.description };
+        await settings.experimental_set({ botApiUrl: to } as never);
+        setBotApi(to);
+        // Each server numbers updates its own way: the old offset means nothing to the new one.
+        store.del("ingress:offset");
+        ingressBackoff = 10_000;
+        const me = await call(to, "getMe");
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            ...state(),
+            from,
+            loggedOut: out.ok,
+            getMe: me.ok,
+            ...(me.ok
+              ? {}
+              : {
+                  getMeError: me.description,
+                  note:
+                    to === CLOUD_BOT_API
+                      ? "The cloud takes the bot back 10 minutes after its logOut; the bridge retries by itself."
+                      : "Check: systemctl status telegram-bot-api",
+                }),
+          }),
+        };
+      }
+      if (cmd === "file-selftest") {
+        const mb = Number(key ?? 50);
+        // The file is held in memory three times over: the self-test stays small.
+        if (!Number.isFinite(mb) || mb <= 0 || mb > 200) return { exitCode: 1, stderr: "megabytes 1..200" };
+        const secret = await botToken().catch(() => "");
+        const chat = ownerId();
+        if (!secret || !chat) return { exitCode: 1, stderr: "bot_not_paired" };
+        const size = Math.round(mb * 1048576);
+        const bytes = new Uint8Array(size);
+        for (let i = 0; i < size; i += 65536) crypto.getRandomValues(bytes.subarray(i, Math.min(size, i + 65536)));
+        const form = new FormData();
+        form.set("chat_id", String(chat));
+        form.set("disable_notification", "true");
+        form.set("caption", "🔧 Проверка приёма больших файлов — удалю сразу.");
+        form.set("document", new Blob([bytes]), `selftest-${mb}mb.bin`);
+        const t0 = Date.now();
+        let sent: { message_id: number; document?: { file_id: string; file_size?: number } } | undefined;
+        try {
+          const r = await fetch(`${botApiUrl()}/bot${secret}/sendDocument`, { method: "POST", body: form, signal: AbortSignal.timeout(600_000) });
+          const d = (await r.json()) as { ok?: boolean; result?: typeof sent; description?: string };
+          if (!d.ok || !d.result?.document) return { exitCode: 1, stderr: "upload_failed: " + String(d.description ?? r.status).replaceAll(secret, "…") };
+          sent = d.result;
+        } catch (e) {
+          return { exitCode: 1, stderr: "upload_failed: " + (e instanceof Error ? e.name : "error") };
+        }
+        const uploadMs = Date.now() - t0;
+        await fetch(`${botApiUrl()}/bot${secret}/deleteMessage`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ chat_id: chat, message_id: sent!.message_id }),
+        }).catch(() => {});
+        const cfg = await settings.get();
+        const dir = join(String((cfg as { inboxDir?: unknown }).inboxDir || DEFAULT_INBOX), "selftest");
+        const t1 = Date.now();
+        try {
+          const path = await saveTelegramFile(botToken, sent!.document!.file_id, `selftest-${mb}mb.bin`, dir, lifetime.signal);
+          const { stat, unlink, readFile } = await import("node:fs/promises");
+          const got = await stat(path);
+          const same = Buffer.from(await readFile(path)).equals(Buffer.from(bytes));
+          await unlink(path).catch(() => {});
+          return {
+            exitCode: same ? 0 : 1,
+            stdout: JSON.stringify({ botApi: botApiUrl(), sizeMb: mb, uploadMs, fetchMs: Date.now() - t1, savedBytes: got.size, sameBytes: same, savedTo: path, removed: true, messageDeleted: true }),
+          };
+        } catch (e) {
+          return { exitCode: 1, stderr: "fetch_failed: " + (e instanceof Error ? e.message : "error") };
         }
       }
       if (cmd === "chat-status")
@@ -1305,7 +1485,7 @@ export default async function plugin(bb: BbPluginApi) {
       }
       if (cmd === "sync") await sync();
       else if (cmd !== "status")
-        return { exitCode: 1, stderr: "Use status, sync or bind" };
+        return { exitCode: 1, stderr: "Use status, sync, bind or bot-api" };
       return { exitCode: 0, stdout: JSON.stringify(await status(), null, 2) };
     },
   });
@@ -1373,6 +1553,7 @@ export default async function plugin(bb: BbPluginApi) {
       let single = false;
       let pinned = false;
       let currentUrl = "";
+      let inboxDir = "";
       let language: "ru" | "en" = "ru";
       let activeAbort: AbortController | undefined;
       let pendingWake = false;
@@ -1397,8 +1578,10 @@ export default async function plugin(bb: BbPluginApi) {
             confirmNewChat = cfg.confirmNewChat === true;
             single = cfg.layout === "single";
             pinned = cfg.pinnedChat === true;
+            extraUsers = parseExtraUsers(cfg.extraUsers);
             currentUrl = new URL(cfg.appUrl).origin;
             language = cfg.language as "ru" | "en";
+            inboxDir = String((cfg as { inboxDir?: unknown }).inboxDir ?? "");
             if (!bridge) {
               if (spool) await mkdir(spool, { recursive: true, mode: 0o700 });
               activeAbort = new AbortController();
@@ -1412,6 +1595,7 @@ export default async function plugin(bb: BbPluginApi) {
                 sdk: bb.sdk,
                 tg: telegram(botToken, bridgeSignal, 15_000, ownerId),
                 owner: ownerId,
+                extra: () => extraUsers,
                 spool,
                 get baseUrl() {
                   return currentUrl;
@@ -1423,6 +1607,7 @@ export default async function plugin(bb: BbPluginApi) {
                 pinned: () => pinned,
                 language: () => language,
                 wake: wakeChat,
+                log: (line) => bb.log.info(line),
                 transcribe: (v) =>
                   transcribeTelegramVoice(botToken, bb.sdk, v, bridgeSignal),
                 fetchFile: (f, deadline) =>
@@ -1430,7 +1615,23 @@ export default async function plugin(bb: BbPluginApi) {
                     botToken,
                     f.fileId,
                     AbortSignal.any([bridgeSignal, deadline]),
+                    botFileLimit(),
+                    botApiLocal() ? 600_000 : 120_000,
                   ),
+                fileLimit: botFileLimit,
+                // A file too big for BB's attachments lands in the inbox folder of the day; the agent gets its path.
+                saveFile: (f, deadline) =>
+                  saveTelegramFile(
+                    botToken,
+                    f.fileId,
+                    f.name,
+                    join(inboxDir || DEFAULT_INBOX, new Date().toISOString().slice(0, 10)),
+                    AbortSignal.any([bridgeSignal, deadline]),
+                  ),
+                // A local server first downloads a big file from Telegram: up to 2000 MB needs more than three minutes.
+                get filesDeadlineMs() {
+                  return botApiLocal() ? 30 * 60_000 : undefined;
+                },
               });
               bridge.recover();
             }
@@ -1533,7 +1734,11 @@ export default async function plugin(bb: BbPluginApi) {
           });
           ingressError = null;
           for (const u of updates) {
-            const route = routeUpdate(u, ownerId(), livePairCode(), cfg.layout === "single");
+            extraUsers = parseExtraUsers(cfg.extraUsers);
+            const route = routeUpdate(u, ownerId(), livePairCode(), cfg.layout === "single", extraUsers);
+            // Short service answers go back to the chat that wrote: the owner's or an extra user's.
+            const from = u.message?.chat?.id ?? u.callback_query?.message?.chat?.id;
+            const back = typeof from === "number" && from !== ownerId() && extraUsers.includes(from) ? { strangerChatId: from } : {};
             if (route.kind === "pair") {
               store.put("owner:id", route.userId);
               store.del("pair:code");
@@ -1551,23 +1756,24 @@ export default async function plugin(bb: BbPluginApi) {
                 await tg("sendMessage", { strangerChatId: route.chatId, text: translate(cfg.language as "ru" | "en", "Этот бот работает только со своим владельцем.") }).catch(() => {});
               }
             } else if (route.kind === "refuse") {
-              await tg("sendMessage", { message_thread_id: route.topicId || undefined, text: translate(cfg.language as "ru" | "en", "Я читаю текст, голосовые, фото и файлы. Напиши словами, что сделать.") }).catch(() => {});
-            } else if (route.kind === "chat" && (route.input.callback?.startsWith("ph:") || (route.input.replyTo && store.get("phmsg:" + route.input.replyTo)))) {
+              await tg("sendMessage", { ...back, message_thread_id: route.topicId || undefined, text: translate(cfg.language as "ru" | "en", "Я читаю текст, голосовые, фото и файлы. Напиши словами, что сделать.") }).catch(() => {});
+            } else if (route.kind === "chat" && route.input.chatId === ownerId() && (route.input.callback?.startsWith("ph:") || (route.input.replyTo && store.get("phmsg:" + route.input.replyTo)))) {
               await handlePhaseInput(route.input, cfg.language as "ru" | "en");
             } else if (route.kind === "chat" && cfg.chatEnabled && bridge) {
               // A message the bridge's schema refuses is answered once and passed, never fetched again forever.
               if (!bridge.take(route.input))
-                await tg("sendMessage", { message_thread_id: route.input.topicId || undefined, text: translate(cfg.language as "ru" | "en", "⚠️ Не смог принять это сообщение. Отправь его иначе — например, текстом.") }).catch(() => {});
+                await tg("sendMessage", { ...back, message_thread_id: route.input.topicId || undefined, text: translate(cfg.language as "ru" | "en", "⚠️ Не смог принять это сообщение. Отправь его иначе — например, текстом.") }).catch(() => {});
               chatWake?.();
             } else if (route.kind === "chat" && !cfg.chatEnabled) {
               // Conversation not connected: said once an hour, not on every message.
               if (Date.now() - (store.get<number>("chatOffSaidAt") ?? 0) > 3_600_000) {
                 store.put("chatOffSaidAt", Date.now());
-                await tg("sendMessage", { message_thread_id: route.input.topicId || undefined, text: translate(cfg.language as "ru" | "en", "Общение с BB из Telegram выключено. Включи его на странице плагина Telegram Projects.") }).catch(() => {});
+                await tg("sendMessage", { ...back, message_thread_id: route.input.topicId || undefined, text: translate(cfg.language as "ru" | "en", "Общение с BB из Telegram выключено. Включи его на странице плагина Telegram Projects.") }).catch(() => {});
               }
             } else if (route.kind === "tasks")
               // A refused reply (a deleted topic) must not hold the updates after it.
               await tg("sendMessage", {
+                ...back,
                 message_thread_id: route.topicId || undefined,
                 text: taskList(route.topicId, cfg.language as "ru" | "en"),
               }).catch(() => {});

@@ -10,6 +10,7 @@ import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 import * as readline from "node:readline";
 import { renderWrapperScript } from "./wrapper-script.ts";
+import { ensureSteerHooksInstalled } from "./steer-hook-script.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -528,6 +529,7 @@ export async function runInstall(options: InstallOptions): Promise<InstallResult
         await ensureLinked(installDir, binDir, "agy_acp_server_raw.par", false, notes, binaryName);
         wrapper = await installWrapper(binDir, binaryName, node.path, resolve(installDir, binaryName), entry.args ?? [], notes);
         link = wrapper;
+        ensureSteerHooksInstalled({ nodePath: node.path, installDir, notes });
       }
       if (helper) await ensureLinked(installDir, binDir, helper, target.isWindows, notes);
       if (target.isWindows) await appendUserPathWindows(binDir, options.updatePath === true, notes);
@@ -608,6 +610,7 @@ export async function runInstall(options: InstallOptions): Promise<InstallResult
       await ensureLinked(installDir, binDir, "agy_acp_server_raw.par", false, notes, binaryName);
       wrapper = await installWrapper(binDir, binaryName, nodePath!, resolve(installDir, binaryName), entry.args ?? [], notes);
       link = wrapper;
+      ensureSteerHooksInstalled({ nodePath: nodePath!, installDir, notes });
     }
   } catch (err) {
     return fail(`Could not install the ${target.isWindows ? "binary" : "raw link or wrapper"}: ${(err as Error).message}`);
